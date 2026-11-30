@@ -115,8 +115,9 @@ public:
   void mkfs_super(KeyValueDB::Transaction& t);
   /// fsck: the state of the zone ref check.
   ///
-  /// The check compares two sets of (zone, object) pairs: the zone ref
-  /// keys, and the zones each onode has data in.  One set in memory costs
+  /// The check compares two sets of zone refs: the zone ref keys, and what
+  /// the onodes say, which is the zones each onode has data in with the
+  /// offset the onode has for the zone.  One set in memory costs
   /// about 240 bytes per pair, so the first pass keeps only a count and a
   /// sum of hashes per zone: a key adds to them, an onode subtracts from
   /// them.  A zone whose two sets are the same ends at zero.  Only the
@@ -128,8 +129,9 @@ public:
     };
     std::vector<sum_t> sums;       ///< per zone: the keys minus the onodes
     std::set<uint32_t> bad_zones;  ///< the zones of the second pass
-    /// second pass: the keys of the bad zones, zone -> object -> offset
-    std::map<uint32_t, std::unordered_map<ghobject_t, uint64_t>> refs;
+    /// second pass: the keys of the bad zones, zone -> object -> offsets
+    std::map<uint32_t,
+	     std::unordered_map<ghobject_t, std::vector<uint64_t>>> refs;
   };
 
   void fsck_note_blob(
@@ -142,10 +144,7 @@ public:
     fsck_zone_refs_t *zone_refs);
   /// Find the zones that need the second pass, and load their keys.
   /// Returns false if there is none.
-  bool fsck_load_bad_zones(
-    fsck_zone_refs_t& zone_refs,
-    BlueStoreRepairer* repairer,
-    int64_t& errors);
+  bool fsck_load_bad_zones(fsck_zone_refs_t& zone_refs);
   /// second pass: check the onode against the keys of the bad zones
   void fsck_check_refs(
     OnodeRef& o,
@@ -272,10 +271,7 @@ inline void BlueStoreZoned::fsck_note_refs(
   BLUESTORE_ZONED_STUB;
 }
 
-inline bool BlueStoreZoned::fsck_load_bad_zones(
-  fsck_zone_refs_t& zone_refs,
-  BlueStoreRepairer* repairer,
-  int64_t& errors)
+inline bool BlueStoreZoned::fsck_load_bad_zones(fsck_zone_refs_t& zone_refs)
 {
   BLUESTORE_ZONED_STUB;
 }

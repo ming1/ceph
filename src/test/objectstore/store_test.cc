@@ -12728,6 +12728,97 @@ TEST_P(CorruptedOnodesTest, Fsck_FixZoneRefs)
   cleanup_store();
 }
 
+TEST_P(CorruptedOnodesTest, Fsck_FixZoneRefOffsets)
+{
+  if (!smr) {
+    GTEST_SKIP() << "not smr, skipping";
+  }
+  SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
+  prepare_store();
+
+  mount();
+  BlueStore* bs = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bs);
+  KeyValueDB* pdb = bs->get_kv();
+  // to be inline with BlueStore.cc
+  const string PREFIX_ZONED_CL_INFO = "G";
+  const string PREFIX_OBJ = "O";
+  auto trans = pdb->get_transaction();
+  int moved = 0;
+  int stray = 0;
+  uint32_t zone_of_zzzz = 0;
+  bool have_zzzz = false;
+  KeyValueDB::Iterator it = pdb->get_iterator(PREFIX_ZONED_CL_INFO);
+  for (it->seek_to_first(); it->valid(); it->next()) {
+    string key = it->key();
+    if (key.contains("my_special_object") && !moved) {
+      // the key of this object gets another offset than its onode has:
+      // the offset, a big-endian u64, follows the zone number
+      trans->rmkey(PREFIX_ZONED_CL_INFO, key);
+      ASSERT_LT((unsigned char)key[11], 0xff);
+      ++key[11];
+      trans->set(PREFIX_ZONED_CL_INFO, key, bufferlist());
+      ++moved;
+    } else if (key.contains("aaaa_Object") && !stray) {
+      // a key of an object that does not exist
+      auto pos = key.find("aaaa_Object");
+      key[pos] = 'b';
+      trans->set(PREFIX_ZONED_CL_INFO, key, bufferlist());
+      ++stray;
+    } else if (key.contains("zzzz_Object") && !have_zzzz) {
+      // the zone number is a big-endian u32
+      zone_of_zzzz = ((unsigned char)key[0] << 24) | ((unsigned char)key[1] << 16) |
+	((unsigned char)key[2] << 8) | (unsigned char)key[3];
+      have_zzzz = true;
+    }
+  }
+  ASSERT_EQ(moved, 1);
+  ASSERT_EQ(stray, 1);
+  ASSERT_TRUE(have_zzzz);
+  // a key that cannot be decoded
+  trans->set(PREFIX_ZONED_CL_INFO, "x", bufferlist());
+
+  // The onode of this object loses the zone it has data in, and gets a zone
+  // it has no data in.
+  int onodes = 0;
+  it = pdb->get_iterator(PREFIX_OBJ);
+  for (it->seek_to_first(); it->valid(); it->next()) {
+    string key = it->key();
+    if (!key.contains("zzzz_Object") || !key.ends_with("o")) {
+      continue;
+    }
+    bufferlist v = it->value();
+    v.rebuild();
+    auto p = v.front().begin_deep();
+    bluestore_onode_t onode;
+    onode.decode(p);
+    bufferlist rest;
+    rest.substr_of(v, p.get_offset(), v.length() - p.get_offset());
+    ASSERT_EQ(onode.zone_offset_refs.erase(zone_of_zzzz), 1u);
+    uint32_t other = zone_of_zzzz + 1;
+    while (onode.zone_offset_refs.count(other)) {
+      ++other;
+    }
+    onode.zone_offset_refs[other] = 0;
+    bufferlist nv;
+    encode(onode, nv, 0);
+    nv.claim_append(rest);
+    trans->set(PREFIX_OBJ, key, nv);
+    ++onodes;
+  }
+  ASSERT_EQ(onodes, 1);
+  ASSERT_EQ(pdb->submit_transaction_sync(trans), 0);
+  it.reset();
+  umount();
+
+  // the moved key, the stray key, the bad key, and two for the onode
+  ASSERT_EQ(store->fsck(false), 5);
+  ASSERT_EQ(store->repair(false), 0);
+  ASSERT_EQ(store->fsck(false), 0);
+
+  cleanup_store();
+}
+
 TEST_P(CorruptedOnodesTest, Fsck_FixExtraShard)
 {
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");

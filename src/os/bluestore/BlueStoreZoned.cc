@@ -220,11 +220,12 @@ void BlueStoreZoned::fsck_note_blob(
 static constexpr size_t ZONE_REF_KEY_OBJECT_POS =
   sizeof(uint32_t) + sizeof(uint64_t);
 
-// fsck: the hash of one (zone, object) pair.  "okey" is the object's part of
-// a zone ref key.  The offset is left out: the check does not compare it.
-static uint64_t fsck_zone_ref_hash(uint32_t zone, std::string_view okey)
+// fsck: the hash of one zone ref.  "okey" is the object's part of the key.
+static uint64_t fsck_zone_ref_hash(uint32_t zone, uint64_t offset,
+				   std::string_view okey)
 {
-  return XXH64(okey.data(), okey.size(), zone);
+  return XXH64(okey.data(), okey.size(),
+	       XXH64(&offset, sizeof(offset), zone));
 }
 
 void BlueStoreZoned::fsck_note_refs(
@@ -243,7 +244,14 @@ void BlueStoreZoned::fsck_note_refs(
       }
       auto& s = zone_refs->sums[zone];
       --s.count;
-      s.hash -= fsck_zone_ref_hash(zone, okey);
+      auto q = o->onode.zone_offset_refs.find(zone);
+      if (q == o->onode.zone_offset_refs.end()) {
+	// data in a zone that the onode does not list
+	zone_refs->bad_zones.insert(zone);
+      } else {
+	// the key has the offset that the onode has, not the first offset
+	s.hash -= fsck_zone_ref_hash(zone, q->second, okey);
+      }
     }
   }
   // The onode lists a zone it has no data in.  The sums cannot show this
@@ -255,10 +263,7 @@ void BlueStoreZoned::fsck_note_refs(
   }
 }
 
-bool BlueStoreZoned::fsck_load_bad_zones(
-  fsck_zone_refs_t& zone_refs,
-  BlueStoreRepairer* repairer,
-  int64_t& errors)
+bool BlueStoreZoned::fsck_load_bad_zones(fsck_zone_refs_t& zone_refs)
 {
   for (uint32_t zone = 0; zone < zone_refs.sums.size(); ++zone) {
     auto& s = zone_refs.sums[zone];
@@ -297,14 +302,8 @@ bool BlueStoreZoned::fsck_load_bad_zones(
       if (z != zone) {
 	break;
       }
-      if (!refs.emplace(oid, offset).second) {
-	derr << "fsck error: second zone ref in zone 0x" << std::hex << zone
-	     << " offset 0x" << offset << std::dec << " for " << oid << dendl;
-	if (repairer) {
-	  repairer->remove_key(bstore->db, PREFIX_ZONED_CL_INFO, key);
-	}
-	++errors;
-      }
+      // in the order of the keys: lowest offset first
+      refs[oid].push_back(offset);
     }
   }
   return true;
@@ -334,16 +333,60 @@ void BlueStoreZoned::fsck_check_refs(
     auto& refs = z->second;
     auto p = refs.find(oid);
     if (p != refs.end()) {
-      if (first_offset < p->second) {
-	dout(20) << " slightly wonky zone ref 0x" << std::hex << zone
-	     << " offset 0x" << p->second
-	     << " but first offset is 0x" << first_offset
-	     << "; this can happen due to clone_range"
-	     << dendl;
+      // The object has one key in the zone, with the offset that its onode
+      // has: that is the key a later release of the ref removes.  The
+      // offset need not be the first offset of the object in the zone
+      // (clone_range).
+      auto& offsets = p->second;
+      auto q = onode_refs.find(zone);
+      uint64_t keep;
+      bool keep_has_key = true;
+      if (q == onode_refs.end()) {
+	keep = offsets.front();
+	derr << "fsck error: " << oid << " has a zone ref for zone 0x"
+	     << std::hex << zone << " offset 0x" << keep << std::dec
+	     << " but its onode does not list the zone" << dendl;
+	++errors;
+	if (repairer) {
+	  onode_refs.emplace(zone, keep);
+	  onode_changed = true;
+	  ++fixed;
+	}
       } else {
-	dout(20) << " good zone ref 0x" << std::hex << zone << " offset 0x" << p->second
-		 << " <= first offset 0x" << first_offset
-		 << std::dec << dendl;
+	keep = q->second;
+	if (std::find(offsets.begin(), offsets.end(), keep) == offsets.end()) {
+	  keep_has_key = false;
+	  derr << "fsck error: " << oid << " has a zone ref for zone 0x"
+	       << std::hex << zone << " offset 0x" << offsets.front()
+	       << " but its onode has offset 0x" << keep << std::dec << dendl;
+	  ++errors;
+	  if (repairer) {
+	    get_zone_offset_object_key(zone, keep, oid,
+				       &keys_to_add.emplace_back());
+	    ++fixed;
+	  }
+	}
+      }
+      // every other key of the object in this zone is one too many
+      // (the first one is the error above, if the kept offset has no key)
+      bool reported = !keep_has_key;
+      for (auto offset : offsets) {
+	if (offset == keep) {
+	  continue;
+	}
+	if (!reported) {
+	  derr << "fsck error: second zone ref in zone 0x" << std::hex << zone
+	       << " offset 0x" << offset << std::dec << " for " << oid << dendl;
+	  ++errors;
+	}
+	if (repairer) {
+	  get_zone_offset_object_key(zone, offset, oid,
+				     &keys_to_rm.emplace_back());
+	  if (!reported) {
+	    ++fixed;
+	  }
+	}
+	reported = false;
       }
       refs.erase(p);
     } else {
@@ -386,8 +429,10 @@ void BlueStoreZoned::fsck_check_refs(
       auto q = refs.find(oid);
       if (q != refs.end()) {
 	if (repairer) {
-	  get_zone_offset_object_key(zone, q->second, oid,
-				     &keys_to_rm.emplace_back());
+	  for (auto offset : q->second) {
+	    get_zone_offset_object_key(zone, offset, oid,
+				       &keys_to_rm.emplace_back());
+	  }
 	}
 	refs.erase(q);
       }
@@ -427,14 +472,16 @@ void BlueStoreZoned::fsck_check_stray_refs(
 {
   // what is left has no object that references the zone
   for (auto& [zone, refs] : zone_refs.refs) {
-    for (auto& [oid, offset] : refs) {
-      derr << "fsck error: stray zone ref 0x" << std::hex << zone
-	   << " offset 0x" << offset << " -> " << std::dec << oid << dendl;
-      ++errors;
-      if (repairer) {
-	string key;
-	get_zone_offset_object_key(zone, offset, oid, &key);
-	repairer->remove_key(bstore->db, PREFIX_ZONED_CL_INFO, key);
+    for (auto& [oid, offsets] : refs) {
+      for (auto offset : offsets) {
+	derr << "fsck error: stray zone ref 0x" << std::hex << zone
+	     << " offset 0x" << offset << " -> " << std::dec << oid << dendl;
+	++errors;
+	if (repairer) {
+	  string key;
+	  get_zone_offset_object_key(zone, offset, oid, &key);
+	  repairer->remove_key(bstore->db, PREFIX_ZONED_CL_INFO, key);
+	}
       }
     }
   }
@@ -496,7 +543,7 @@ void BlueStoreZoned::fsck_load(
 	auto& s = zone_refs.sums[zone];
 	++s.count;
 	s.hash += fsck_zone_ref_hash(
-	  zone, std::string_view(key).substr(ZONE_REF_KEY_OBJECT_POS));
+	  zone, offset, std::string_view(key).substr(ZONE_REF_KEY_OBJECT_POS));
       }
     }
   }

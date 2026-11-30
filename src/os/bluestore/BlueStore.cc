@@ -7182,7 +7182,7 @@ void BlueStore::_fsck_recheck_zone_refs(
   int64_t& errors)
 {
   int64_t errors_before = errors;
-  if (!zoned.fsck_load_bad_zones(zone_refs, repairer, errors)) {
+  if (!zoned.fsck_load_bad_zones(zone_refs)) {
     return;
   }
   auto it = db->get_iterator(PREFIX_OBJ, KeyValueDB::ITERATOR_NOCACHE);
