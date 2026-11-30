@@ -301,8 +301,14 @@ namespace bluestore {
       new_zone_offset_refs[std::make_pair(o, zone)] = offset;
     }
     void note_release_zone_offset(OnodeRef& o, uint32_t zone, uint64_t offset) {
-      old_zone_offset_refs[std::make_pair(o, zone)] = offset;
       o->onode.zone_offset_refs.erase(zone);
+      // A ref that this transaction added has no key in the db yet.  Forget
+      // it: txc_finalize_kv() sets the new keys after it removes the old
+      // ones, so the key would stay.
+      if (new_zone_offset_refs.erase(std::make_pair(o, zone))) {
+	return;
+      }
+      old_zone_offset_refs[std::make_pair(o, zone)] = offset;
     }
 
     void aio_finish(BlueStore* store) override {

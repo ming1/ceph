@@ -13810,6 +13810,238 @@ TEST_P(StoreTestSpecificAUSize, ZonedCloneOverwriteV2CompressedTest) {
   doZonedCloneOverwriteTest(store.get(), true);
 }
 
+// Several operations on one object in one transaction.  The zone refs that
+// the transaction adds and the ones it releases must net out: a ref that is
+// added and released again leaves no key, and a rename moves the keys that
+// are in the store and the ones the transaction adds.
+void doZonedOneTxnRefsTest(ObjectStore *store)
+{
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store);
+  ceph_assert(bstore);
+  const uint64_t obj_size = 64 * 1024;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto oid = [&](const std::string& name) {
+    return ghobject_t(hobject_t(sobject_t(name, CEPH_NOSNAP), "", 0, 555, ""));
+  };
+  auto content = [&](unsigned seed) {
+    bufferptr bp(obj_size);
+    std::mt19937_64 rng(seed);
+    for (uint64_t off = 0; off < obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    bufferlist bl;
+    bl.append(bp);
+    return bl;
+  };
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  // the number of zone ref keys of an object
+  auto keys = [&](const std::string& name) {
+    ch->flush();
+    int n = 0;
+    KeyValueDB::Iterator it = bstore->get_kv()->get_iterator("G");
+    for (it->seek_to_first(); it->valid(); it->next()) {
+      if (it->key().contains(name)) {
+	++n;
+      }
+    }
+    return n;
+  };
+  auto run = [&](ObjectStore::Transaction&& t) {
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  };
+  // an object with data, written by a transaction of its own
+  auto create = [&](const std::string& name) {
+    bufferlist bl = content(7);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(name), 0, bl.length(), bl);
+    run(std::move(t));
+    ASSERT_EQ(1, keys(name));
+  };
+  bufferlist bl = content(1), bl2 = content(2);
+  std::set<std::string> left;   // the objects that exist at the end
+
+  {
+    SCOPED_TRACE("write, remove");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_rm"), 0, bl.length(), bl);
+    t.remove(cid, oid("o_wr_rm"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_rm"));
+  }
+  {
+    SCOPED_TRACE("write, truncate to 0");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_trunc"), 0, bl.length(), bl);
+    t.truncate(cid, oid("o_wr_trunc"), 0);
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_trunc"));
+    left.insert("o_wr_trunc");
+  }
+  {
+    SCOPED_TRACE("write, zero all");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_zero"), 0, bl.length(), bl);
+    t.zero(cid, oid("o_wr_zero"), 0, bl.length());
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_zero"));
+    left.insert("o_wr_zero");
+  }
+  {
+    SCOPED_TRACE("write, overwrite");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_wr"), 0, bl.length(), bl);
+    t.write(cid, oid("o_wr_wr"), 0, bl2.length(), bl2);
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_wr_wr"));
+    left.insert("o_wr_wr");
+  }
+  {
+    SCOPED_TRACE("remove, write again");
+    create("o_rm_wr");
+    ObjectStore::Transaction t;
+    t.remove(cid, oid("o_rm_wr"));
+    t.write(cid, oid("o_rm_wr"), 0, bl2.length(), bl2);
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_rm_wr"));
+    left.insert("o_rm_wr");
+  }
+  {
+    SCOPED_TRACE("truncate to 0, write again");
+    create("o_trunc_wr");
+    ObjectStore::Transaction t;
+    t.truncate(cid, oid("o_trunc_wr"), 0);
+    t.write(cid, oid("o_trunc_wr"), 0, bl2.length(), bl2);
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_trunc_wr"));
+    left.insert("o_trunc_wr");
+  }
+  {
+    SCOPED_TRACE("write, clone, remove the head");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_cl_head"), 0, bl.length(), bl);
+    t.clone(cid, oid("o_cl_head"), oid("o_cl_clone"));
+    t.remove(cid, oid("o_cl_head"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_cl_head"));
+    ASSERT_EQ(1, keys("o_cl_clone"));
+    left.insert("o_cl_clone");
+  }
+  {
+    SCOPED_TRACE("clone range, remove the target");
+    create("o_cr_src");
+    ObjectStore::Transaction t;
+    t.clone_range(cid, oid("o_cr_src"), oid("o_cr_dst"), 0, bl.length(), 0);
+    t.remove(cid, oid("o_cr_dst"));
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_cr_src"));
+    ASSERT_EQ(0, keys("o_cr_dst"));
+    left.insert("o_cr_src");
+  }
+  {
+    SCOPED_TRACE("write, rename");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_ren_a"), 0, bl.length(), bl);
+    t.collection_move_rename(cid, oid("o_wr_ren_a"), cid, oid("o_wr_ren_b"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_ren_a"));
+    ASSERT_EQ(1, keys("o_wr_ren_b"));
+    left.insert("o_wr_ren_b");
+  }
+  {
+    SCOPED_TRACE("write, rename, remove");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_ren_rm_a"), 0, bl.length(), bl);
+    t.collection_move_rename(cid, oid("o_wr_ren_rm_a"), cid, oid("o_wr_ren_rm_b"));
+    t.remove(cid, oid("o_wr_ren_rm_b"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_ren_rm_a"));
+    ASSERT_EQ(0, keys("o_wr_ren_rm_b"));
+  }
+  {
+    SCOPED_TRACE("rename, remove");
+    create("o_ren_rm_a");
+    ObjectStore::Transaction t;
+    t.collection_move_rename(cid, oid("o_ren_rm_a"), cid, oid("o_ren_rm_b"));
+    t.remove(cid, oid("o_ren_rm_b"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_ren_rm_a"));
+    ASSERT_EQ(0, keys("o_ren_rm_b"));
+  }
+  {
+    SCOPED_TRACE("truncate to 0, rename");
+    create("o_trunc_ren_a");
+    ObjectStore::Transaction t;
+    t.truncate(cid, oid("o_trunc_ren_a"), 0);
+    t.collection_move_rename(cid, oid("o_trunc_ren_a"), cid, oid("o_trunc_ren_b"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_trunc_ren_a"));
+    ASSERT_EQ(0, keys("o_trunc_ren_b"));
+    left.insert("o_trunc_ren_b");
+  }
+  {
+    SCOPED_TRACE("rename, rename back");
+    create("o_ren_back_a");
+    ObjectStore::Transaction t;
+    t.collection_move_rename(cid, oid("o_ren_back_a"), cid, oid("o_ren_back_b"));
+    t.collection_move_rename(cid, oid("o_ren_back_b"), cid, oid("o_ren_back_a"));
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_ren_back_a"));
+    ASSERT_EQ(0, keys("o_ren_back_b"));
+    left.insert("o_ren_back_a");
+  }
+  {
+    SCOPED_TRACE("rename, overwrite");
+    create("o_ren_wr_a");
+    ObjectStore::Transaction t;
+    t.collection_move_rename(cid, oid("o_ren_wr_a"), cid, oid("o_ren_wr_b"));
+    t.write(cid, oid("o_ren_wr_b"), 0, bl2.length(), bl2);
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_ren_wr_a"));
+    ASSERT_EQ(1, keys("o_ren_wr_b"));
+    left.insert("o_ren_wr_b");
+  }
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(true));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    for (auto& name : left) {
+      t.remove(cid, oid(name));
+    }
+    t.remove_collection(cid);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedOneTxnRefsTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedOneTxnRefsTest(store.get());
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedOneTxnRefsV2Test) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "true");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedOneTxnRefsTest(store.get());
+}
+
 TEST_P(StoreTestOmapUpgrade, NoOmapHeader) {
   if (string(GetParam()) != "bluestore")
     return;

@@ -877,20 +877,40 @@ void BlueStoreZoned::rename_refs(
   OnodeRef& oldo,
   OnodeRef& newo)
 {
-  // adjust zone refs
-  for (auto& [zone, offset] : newo->onode.zone_offset_refs) {
+  // The onode has taken the new name, and txc_finalize_kv() builds the keys
+  // of the refs that this transaction adds and releases from the name the
+  // onode has then.  The keys in the db have the old name, so remove them
+  // here.
+  auto rm_old_key = [&](uint32_t zone, uint64_t offset) {
     dout(20) << __func__ << " rm ref zone 0x" << std::hex << zone
 	     << " offset 0x" << offset << std::dec
 	     << " -> " << oldo->oid << dendl;
     string key;
     get_zone_offset_object_key(zone, offset, oldo->oid, &key);
     txc->t->rmkey(PREFIX_ZONED_CL_INFO, key);
-
-    dout(20) << __func__ << " add ref zone 0x" << std::hex << zone
-	     << " offset 0x" << offset << std::dec
-	     << " -> " << newo->oid << dendl;
-    get_zone_offset_object_key(zone, offset, newo->oid, &key);
-    bufferlist v;
-    txc->t->set(PREFIX_ZONED_CL_INFO, key, v);
+  };
+  // the refs that this transaction released before the rename
+  for (auto p = txc->old_zone_offset_refs.begin();
+       p != txc->old_zone_offset_refs.end(); ) {
+    if (p->first.first == newo) {
+      rm_old_key(p->first.second, p->second);
+      p = txc->old_zone_offset_refs.erase(p);
+    } else {
+      ++p;
+    }
+  }
+  // The refs the object has now move to the new name.  They go through
+  // the transaction as new refs, so that a release later in this
+  // transaction takes them back.
+  for (auto& [zone, offset] : newo->onode.zone_offset_refs) {
+    auto [p, added] =
+      txc->new_zone_offset_refs.emplace(std::make_pair(newo, zone), offset);
+    if (added) {
+      rm_old_key(zone, offset);
+      dout(20) << __func__ << " add ref zone 0x" << std::hex << zone
+	       << " offset 0x" << offset << std::dec
+	       << " -> " << newo->oid << dendl;
+    }
+    // else this transaction added the ref: no key has the old name
   }
 }
