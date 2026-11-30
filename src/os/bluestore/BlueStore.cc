@@ -6206,6 +6206,9 @@ int BlueStore::_fsck_check_extents(
 {
   dout(30) << __func__ << " " << ctx_descr << ", extents " << extents << dendl;
   int errors = 0;
+  // only a zoned device has a conventional region
+  const uint64_t conventional_size =
+    bdev->is_smr() ? bdev->get_conventional_region_size() : 0;
   for (auto e : extents) {
     if (!e.is_valid())
       continue;
@@ -6238,6 +6241,16 @@ int BlueStore::_fsck_check_extents(
       if (e.end() > bdev->get_size()) {
         derr << "fsck error:  " << ctx_descr << ", extent " << e
 	     << " past end of block device" << dendl;
+        ++errors;
+      }
+      // On a zoned device all data is in the sequential zones: the
+      // conventional region belongs to BlueFS.  The zone checks start at the
+      // first sequential zone, so an extent here would go unseen.  As for an
+      // extent past the end of the device, there is no repair of its own:
+      // the repair of a stray shared blob removes such a blob.
+      if (e.offset < conventional_size) {
+        derr << "fsck error:  " << ctx_descr << ", extent " << e
+	     << " in the conventional region of a zoned device" << dendl;
         ++errors;
       }
     }
