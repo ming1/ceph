@@ -2067,7 +2067,8 @@ public:
   void inject_broken_shared_blob_key(const std::string& key,
 			 const ceph::buffer::list& bl);
   void inject_no_shared_blob_key();
-  void inject_stray_shared_blob_key(uint64_t sbid);
+  void inject_stray_shared_blob_key(uint64_t sbid,
+				    uint64_t offset = 0xdead0000);
 
   void inject_leaked(uint64_t len);
   void inject_false_free(coll_t cid, ghobject_t oid);

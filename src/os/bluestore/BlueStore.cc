@@ -8549,7 +8549,7 @@ void BlueStore::inject_no_shared_blob_key()
   db->submit_transaction_sync(txn);
 };
 
-void BlueStore::inject_stray_shared_blob_key(uint64_t sbid)
+void BlueStore::inject_stray_shared_blob_key(uint64_t sbid, uint64_t offset)
 {
   KeyValueDB::Transaction txn;
   txn = db->get_transaction();
@@ -8559,7 +8559,7 @@ void BlueStore::inject_stray_shared_blob_key(uint64_t sbid)
   string key;
   get_shared_blob_key(sbid, &key);
   bluestore_shared_blob_t persistent(sbid);
-  persistent.ref_map.get(0xdead0000, min_alloc_size);
+  persistent.ref_map.get(offset, min_alloc_size);
   bufferlist bl;
   encode(persistent, bl);
   dout(20) << __func__ << " sbid " << sbid

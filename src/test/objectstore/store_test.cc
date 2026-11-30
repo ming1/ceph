@@ -14188,6 +14188,50 @@ TEST_P(StoreTestSpecificAUSize, ZonedOneTxnRefsV2Test) {
   doZonedOneTxnRefsTest(store.get());
 }
 
+// All data of a zoned store is in the sequential zones.  fsck must report
+// an extent in the conventional region, as it reports one behind the write
+// pointer of a sequential zone.
+TEST_P(StoreTestSpecificAUSize, ZonedFsckConventionalExtentTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  StartDeferred(0x10000);
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bstore);
+  const uint64_t conv = bstore->get_bdev()->get_conventional_region_size();
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t size = bstore->get_bdev()->get_size();
+  const uint64_t au = bstore->get_min_alloc_size();
+  if (conv == 0) {
+    GTEST_SKIP() << "the device has no conventional zones, skipping";
+  }
+
+  // A stray shared blob with one extent at offset: count the errors of
+  // fsck, then repair, and expect a clean fsck.
+  auto errors_of = [&](uint64_t sbid, uint64_t offset, int *errors) {
+    bstore->inject_stray_shared_blob_key(sbid, offset);
+    ASSERT_EQ(0, bstore->umount());
+    *errors = bstore->fsck(false);
+    // not fatal: the store has to be mounted again for TearDown()
+    EXPECT_GE(bstore->repair(false), 0);
+    EXPECT_EQ(0, bstore->fsck(false));
+    ASSERT_EQ(0, bstore->mount());
+  };
+  // mkfs has reset every zone and nothing was written, so the last zone
+  // is empty and this extent is behind its write pointer
+  int in_sequential = 0, in_conventional = 0;
+  errors_of(1001, size - zone_size, &in_sequential);
+  if (HasFatalFailure()) {
+    return;
+  }
+  errors_of(1002, conv - au, &in_conventional);
+  if (HasFatalFailure()) {
+    return;
+  }
+  ASSERT_GT(in_sequential, 0);
+  ASSERT_EQ(in_sequential, in_conventional);
+}
+
 TEST_P(StoreTestOmapUpgrade, NoOmapHeader) {
   if (string(GetParam()) != "bluestore")
     return;
