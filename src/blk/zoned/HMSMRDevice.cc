@@ -138,7 +138,11 @@ void HMSMRDevice::_pre_close()
 void HMSMRDevice::reset_all_zones()
 {
   dout(10) << __func__ << dendl;
-  zbd_reset_zones(zbd_fd, conventional_region_size, 0);
+  if (zbd_reset_zones(zbd_fd, conventional_region_size, 0) != 0) {
+    derr << __func__ << " resetting the sequential zones failed: "
+	 << cpp_strerror(errno) << dendl;
+    ceph_abort("zbd_reset_zones failed");
+  }
 }
 
 void HMSMRDevice::reset_zone(uint64_t zone)

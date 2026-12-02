@@ -18,6 +18,7 @@
 #include "zoned_types.h"
 
 #include "common/debug.h"
+#include "common/errno.h"
 
 #define dout_context cct
 #define dout_subsys ceph_subsys_bluestore
@@ -409,5 +410,15 @@ void ZonedFreelistManager::mark_zone_to_clean_free(
 
   // block here until this commits so that we don't end up starting to allocate and
   // write to the new zone before this fully commits.
-  kvdb->submit_transaction_sync(txn);
+  //
+  // The device zone is reset by now.  Going on after a failed commit would
+  // hand out a zone that the DB still has as written.  After an abort the
+  // next mount finds the zone reset on the device only, and finishes the job,
+  // see BlueStoreZoned::init_alloc().
+  int r = kvdb->submit_transaction_sync(txn);
+  if (r < 0) {
+    derr << __func__ << " failed to commit the reset of zone 0x" << std::hex
+	 << zone << std::dec << ": " << cpp_strerror(r) << dendl;
+  }
+  ceph_assert(r >= 0);
 }
