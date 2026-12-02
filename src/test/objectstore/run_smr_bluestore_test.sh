@@ -1,10 +1,11 @@
 #!/bin/bash -ex
 
-# 1) run_smr_bluestore_test.sh
-# Setup smr device, run all tests
-
-# 2) run_smr_bluestore_test.sh --smr
-# Setup smr device but skip tests failing on smr
+# run_smr_bluestore_test.sh [ceph_test_objectstore options]
+#
+# Set up an emulated host-managed SMR device and run the whole store test
+# suite on it.  The suite runs with --smr: the zoned tests run, and the
+# tests that cannot work on a zoned device are skipped.  To run a part of
+# the suite, pass a filter, e.g. --gtest_filter='*Zoned*'.
 
 
 before_creation=$(mktemp)
@@ -44,5 +45,5 @@ sudo chmod 666 $DEV
 # https://patchwork.kernel.org/project/linux-block/patch/20210811110505.29649-3-Niklas.Cassel@wdc.com/
 sudo ceph_test_objectstore \
     --bluestore-block-path $DEV \
-    --gtest_filter=*/2 \
-    $*
+    --smr \
+    "$@"
