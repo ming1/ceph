@@ -101,6 +101,10 @@ class BlueStoreZoned {
   /// unwritten, as device offset and length.  Found by init_alloc() and
   /// filled by post_init_alloc().
   std::vector<std::pair<uint64_t, uint64_t>> torn_tails;
+  /// Zones where the freelist has data as written that the device does not
+  /// have, counted by init_alloc().  Nothing can repair this, and the
+  /// allocator cannot write to such a zone.
+  uint64_t lost_write_zones = 0;
 
 public:
   explicit BlueStoreZoned(BlueStore *bstore)
@@ -117,6 +121,10 @@ public:
   int create_shared_alloc(uint64_t alloc_size);
   int init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments);
   void post_init_alloc(const std::map<uint64_t, uint64_t>& zone_adjustments);
+  /// how many zones the last init_alloc() found with committed data missing
+  uint64_t get_lost_write_zones() const {
+    return lost_write_zones;
+  }
   /// mkfs: read the zone layout of the device and reset the zones (unless
   /// bluestore_assume_clean_zones is set)
   void mkfs_prepare();

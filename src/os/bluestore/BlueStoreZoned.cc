@@ -86,6 +86,7 @@ int BlueStoreZoned::init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments)
   // is found again here, from the state the device and the DB have now.
   interrupted_cleans.clear();
   torn_tails.clear();
+  lost_write_zones = 0;
 
   // reconcile zone state
   auto num_zones = bstore->bdev->get_size() / zone_size;
@@ -140,7 +141,11 @@ int BlueStoreZoned::init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments)
       derr << __func__ << " zone 0x" << std::hex << i
 	   << " bluestore write pointer 0x" << zones[i].write_pointer
 	   << " > device write pointer 0x" << p
-	   << std::dec << " -- VERY SUSPICIOUS!" << dendl;
+	   << std::dec << ": committed data is missing on the device" << dendl;
+      // The allocator would hand out space from the write pointer of the
+      // freelist, where the device accepts no write.  A mount fails on this,
+      // see BlueStore::_mount(); fsck opens the store and reports it.
+      ++lost_write_zones;
     } else if (zones[i].write_pointer < p) {
       // this is "normal" in that it can happen after any crash (if we have a
       // write in flight but did not manage to commit the transaction)
@@ -583,8 +588,11 @@ void BlueStoreZoned::fsck_load(
 	tail && zones[i].write_pointer <= p - tail) {
       p += bstore->min_alloc_size - tail;
     }
+    // what init_alloc() counts as lost: the freelist is ahead of the device,
+    // and it is not the reset of a zone that the cleaner did not get to
+    // record
     if (zones[i].write_pointer > p &&
-	zones[i].num_dead_bytes < zones[i].write_pointer) {
+	!(p == 0 && zones[i].num_dead_bytes == zones[i].write_pointer)) {
       derr << "fsck error: zone 0x" << std::hex << i
 	   << " bluestore write pointer 0x" << zones[i].write_pointer
 	   << " > device write pointer 0x" << p

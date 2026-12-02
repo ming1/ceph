@@ -6053,6 +6053,15 @@ int BlueStore::_mount()
     }
   });
 
+  if (bdev->is_smr() && zoned.get_lost_write_zones()) {
+    // Not in _open_db_and_around(): fsck opens the store the same way, and
+    // it has to get far enough to report this.
+    derr << __func__ << " " << zoned.get_lost_write_zones()
+	 << " zone(s) miss data that was committed, see the log above;"
+	 << " not mounting" << dendl;
+    return -EIO;
+  }
+
   r = _upgrade_super();
   if (r < 0) {
     return r;

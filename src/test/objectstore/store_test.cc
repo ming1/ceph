@@ -14970,8 +14970,9 @@ TEST_P(StoreTestSpecificAUSize, ZonedTornWriteTest) {
 }
 
 // The freelist has an allocation unit as written and the device has only
-// a part of it.  That is lost data, not a cut off write: it must be
-// reported, and the mount must not write to the zone.
+// a part of it.  That is lost data, not a cut off write: fsck must report
+// it, and the mount must fail, as the next write to the zone would go to a
+// place where the device takes none.
 TEST_P(StoreTestSpecificAUSize, ZonedLostWriteTest) {
   if (string(GetParam()) != "bluestore" || !smr) {
     GTEST_SKIP() << "not bluestore on a zoned device, skipping";
@@ -15061,11 +15062,35 @@ TEST_P(StoreTestSpecificAUSize, ZonedLostWriteTest) {
   ASSERT_EQ(rel - au / 2, device_wp());
 
   ASSERT_NE(0, store->fsck(false));
-  // the mount goes on with a complaint in the log
-  ASSERT_EQ(0, store->mount());
-  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(-EIO, store->mount());
+  // the failed mount wrote nothing to the zone, and fsck still gets in
   ASSERT_EQ(rel - au / 2, device_wp());
   ASSERT_NE(0, store->fsck(false));
+  // a deep fsck opens the store for writing, as a mount does
+  ASSERT_NE(0, store->fsck(true));
+  ASSERT_EQ(-EIO, store->mount());
+  ASSERT_EQ(rel - au / 2, device_wp());
+
+  // With the missing half back on the device the two write pointers agree
+  // again, and the store mounts.  (The data is not what was written, which
+  // is for a deep fsck to find, not for the mount.)
+  {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    ASSERT_EQ(0, bdev->open(p));
+    IOContext ioc(g_ceph_context, NULL, true);
+    bufferlist bl;
+    bl.append(std::string(au / 2, 'x'));
+    ASSERT_EQ(0, bdev->aio_write(zone * bdev->get_zone_size() + rel - au / 2,
+				 bl, &ioc, false));
+    bdev->aio_submit(&ioc);
+    ioc.aio_wait();
+    ASSERT_EQ(0, ioc.get_return_value());
+    bdev->close();
+    delete bdev;
+  }
+  ASSERT_EQ(rel, device_wp());
   ASSERT_EQ(0, store->mount());
 }
 
