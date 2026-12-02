@@ -70,7 +70,35 @@ int HMSMRDevice::_post_open()
     goto fail;
   }
 
+  // BlueFS lives in the conventional zones at the start of the device, and
+  // everything else works in zones of one size.  Refuse a device that does
+  // not fit, e.g. a ZNS SSD, which has no conventional zones.
+  if (nr_zones == 0) {
+    derr << __func__ << " " << path << " has no conventional zones" << dendl;
+    r = -EINVAL;
+    goto fail;
+  }
   zone_size = zbd_zone_len(&zones[0]);
+  if (zone_size == 0 || size % zone_size) {
+    derr << __func__ << " " << path << " size 0x" << std::hex << size
+	 << " is not a multiple of the zone size 0x" << zone_size << std::dec
+	 << dendl;
+    r = -EINVAL;
+    goto fail;
+  }
+  for (unsigned i = 0; i < nr_zones; ++i) {
+    if (!zbd_zone_cnv(&zones[i]) ||
+	zbd_zone_start(&zones[i]) != i * zone_size ||
+	zbd_zone_len(&zones[i]) != zone_size) {
+      derr << __func__ << " " << path << " zone at 0x" << std::hex
+	   << zbd_zone_start(&zones[i]) << " length 0x"
+	   << zbd_zone_len(&zones[i]) << std::dec
+	   << ": the conventional zones must be at the start of the device"
+	   << " and of one size" << dendl;
+      r = -EINVAL;
+      goto fail;
+    }
+  }
   conventional_region_size = nr_zones * zone_size;
 
   dout(10) << __func__ << " setting zone size to " << zone_size
