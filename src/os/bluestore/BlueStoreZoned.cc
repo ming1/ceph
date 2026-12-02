@@ -806,15 +806,19 @@ void BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
   dout(10) << __func__ << " " << oid << " from zone 0x" << std::hex << zone << std::dec
 	   << dendl;
 
+  // serialize io dispatch vs other transactions
+  std::lock_guard l(atomic_alloc_and_submit_lock);
+
+  // Every transaction of a zoned store runs under the lock above, also one
+  // that splits, merges or removes a collection.  So the collection is looked
+  // up with the lock held: a lookup before it could return the collection
+  // the object was in before a split or a merge.
   CollectionRef cref = bstore->_get_collection_by_oid(oid);
   if (!cref) {
     dout(10) << __func__ << " can't find collection for " << oid << dendl;
     return;
   }
   Collection *c = cref.get();
-
-  // serialize io dispatch vs other transactions
-  std::lock_guard l(atomic_alloc_and_submit_lock);
   std::unique_lock l2(c->lock);
 
   auto o = c->get_onode(oid, false);
