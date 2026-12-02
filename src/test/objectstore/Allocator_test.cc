@@ -1725,4 +1725,70 @@ TEST(ZonedAllocator, marked_zone_without_live_bytes_is_picked)
   a.reset_zone(1);
   EXPECT_EQ(-1, a.pick_zone_to_clean(zoned_min_score, zoned_min_saved));
 }
+
+// The cleaner asks before it moves an object if the space is there, so that
+// a transaction never fails half way.  The answer must be what allocate()
+// would give: whole allocation units only, and nothing from the zone that
+// is being cleaned.
+TEST(ZonedAllocator, can_allocate_is_what_allocate_gives)
+{
+  ZonedAllocator a(g_ceph_context, zoned_num_zones * zoned_zone_size, zoned_au,
+		   zoned_zone_size, 1, "zoned_test");
+  std::vector<zone_state_t> states(zoned_num_zones);
+  states[1] = zoned_full_zone(zoned_au);
+  // one allocation unit and a rest that cannot be allocated
+  states[2].write_pointer = zoned_zone_size - zoned_au - 0x1000;
+  // zone 3 is empty
+  a.init_from_zone_pointers(std::move(states));
+
+  EXPECT_TRUE(a.can_allocate(zoned_zone_size + zoned_au, zoned_au));
+  EXPECT_FALSE(a.can_allocate(zoned_zone_size + 2 * zoned_au, zoned_au));
+
+  a.set_cleaning_zone(3);
+  EXPECT_TRUE(a.can_allocate(zoned_au, zoned_au));
+  EXPECT_FALSE(a.can_allocate(2 * zoned_au, zoned_au));
+  PExtentVector extents;
+  EXPECT_EQ(-ENOSPC, a.allocate(2 * zoned_au, zoned_au, 0, 0, &extents));
+  a.clear_cleaning_zone(3);
+
+  // asking changes nothing: all of it can still be allocated
+  EXPECT_EQ((int64_t)(zoned_zone_size + zoned_au),
+	    a.allocate(zoned_zone_size + zoned_au, zoned_au, 0, 0, &extents));
+  EXPECT_FALSE(a.can_allocate(zoned_au, zoned_au));
+}
+
+// A zone whose live data did not fit into the free space is left alone
+// until there is more free space, which a reset of any zone gives, or less
+// to move, which a release in the zone gives.
+TEST(ZonedAllocator, no_space_mark_ends_with_a_reset_or_a_release)
+{
+  ZonedAllocator a(g_ceph_context, zoned_num_zones * zoned_zone_size, zoned_au,
+		   zoned_zone_size, 1, "zoned_test");
+  std::vector<zone_state_t> states(zoned_num_zones);
+  states[1] = zoned_full_zone(zoned_zone_size / 2);
+  states[2] = zoned_full_zone(zoned_zone_size / 2);
+  states[3] = zoned_full_zone(0);
+  a.init_from_zone_pointers(std::move(states));
+
+  // zone 3 has no live data and the best score
+  EXPECT_EQ(3, a.pick_zone_to_clean(zoned_min_score, zoned_min_saved));
+  a.mark_zone_no_space(1);
+  a.mark_zone_no_space(2);
+  EXPECT_EQ(3, a.pick_zone_to_clean(zoned_min_score, zoned_min_saved));
+
+  // a release in zone 2: less to move there
+  zoned_release(a, 2, zoned_zone_size - zoned_au, zoned_au);
+  a.mark_zone_no_space(3);
+  EXPECT_EQ(3, a.pick_zone_to_clean(zoned_min_score, zoned_min_saved))
+    << "a zone with no live data needs no space";
+  a.reset_zone(3);
+
+  // the reset gave free space: zone 1 is a candidate again, zone 2 is the
+  // better one
+  EXPECT_EQ(2, a.pick_zone_to_clean(zoned_min_score, zoned_min_saved));
+  a.mark_zone_no_space(2);
+  EXPECT_EQ(1, a.pick_zone_to_clean(zoned_min_score, zoned_min_saved));
+  a.mark_zone_no_space(1);
+  EXPECT_EQ(-1, a.pick_zone_to_clean(zoned_min_score, zoned_min_saved));
+}
 #endif // HAVE_LIBZBD

@@ -13875,6 +13875,337 @@ TEST_P(StoreTestSpecificAUSize, ZonedCleanerV2Test) {
   doZonedCleanerTest(store.get(), false);
 }
 
+// A read error on an object the cleaner wants to move must not take the
+// store down.  The object stays where it is, with its zone; everything else
+// is moved and cleaned as usual.
+TEST_P(StoreTestSpecificAUSize, ZonedCleanerReadErrorTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  // the cleaner is turned on below, when the zones are in a known state
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "0.1");
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  SetVal(g_conf(), "bluestore_debug_inject_read_err", "true");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bstore);
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t first_zone =
+    bstore->get_bdev()->get_conventional_region_size() / zone_size;
+  const uint64_t obj_size = 4 * 1024 * 1024;
+  if (zone_size > 512 * 1024 * 1024 || zone_size % (8 * obj_size)) {
+    GTEST_SKIP() << "the zone size does not fit this test";
+  }
+  if (first_zone == 0) {
+    GTEST_SKIP() << "the device has no conventional zones, the first zone"
+		 << " holds more than the objects of this test";
+  }
+  // three zones, each filled with objects of which one in eight is kept
+  const unsigned per_zone = zone_size / obj_size;
+  const unsigned nobj = 3 * per_zone;
+  auto kept = [](unsigned i) { return i % 8 == 0; };
+  // the first object, in the first of the three zones, cannot be read
+  const unsigned bad = 0;
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto oid = [&](unsigned i) {
+    return ghobject_t(hobject_t(sobject_t("cleaner eio " + stringify(i),
+					  CEPH_NOSNAP),
+				"", i * 2654435761u, 555, ""));
+  };
+  auto content = [&](unsigned i) {
+    bufferlist bl;
+    bufferptr bp(obj_size);
+    // not compressible, and different in every object
+    std::mt19937_64 rng(i + 1);
+    for (uint64_t off = 0; off < obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    bl.append(bp);
+    return bl;
+  };
+  for (unsigned i = 0; i < nobj; ++i) {
+    bufferlist bl = content(i);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(i), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  for (unsigned i = 0; i < nobj; ++i) {
+    if (!kept(i)) {
+      ObjectStore::Transaction t;
+      t.remove(cid, oid(i));
+      r = queue_transaction(store, ch, std::move(t));
+      ASSERT_EQ(r, 0);
+    }
+  }
+  bstore->inject_data_error(oid(bad));
+  ch->flush();
+
+  // Now let the cleaner run although the device is far from full.  One
+  // reset zone gives less than a zone of free space, as the live data is
+  // written again, so this waits until the two zones without the bad
+  // object are reset.  The zone of the bad object is tried by then too: a
+  // zone with dead data that has no mark is always picked.
+  struct store_statfs_t before;
+  ASSERT_EQ(0, store->statfs(&before));
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "1");
+  g_conf().apply_changes(nullptr);
+  bool cleaned = false;
+  for (int i = 0; i < 600 && !cleaned; ++i) {
+    struct store_statfs_t now;
+    ASSERT_EQ(0, store->statfs(&now));
+    cleaned = now.available >= before.available + zone_size;
+    if (!cleaned) {
+      usleep(100000);
+    }
+  }
+  ASSERT_TRUE(cleaned) << "two zones were not cleaned within 60 seconds";
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0.25");
+  g_conf().apply_changes(nullptr);
+
+  auto verify = [&](bool with_bad) {
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (!kept(i)) {
+	ASSERT_FALSE(store->exists(ch, oid(i)));
+	continue;
+      }
+      if (i == bad && !with_bad) {
+	continue;
+      }
+      bufferlist expected = content(i);
+      bufferlist in;
+      r = store->read(ch, oid(i), 0, obj_size, in);
+      ASSERT_EQ((int)obj_size, r) << "object " << i;
+      ASSERT_TRUE(bl_eq(expected, in)) << "object " << i;
+    }
+  };
+  verify(false);
+  {
+    bufferlist in;
+    ASSERT_EQ(-EIO, store->read(ch, oid(bad), 0, obj_size, in));
+  }
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    ASSERT_EQ(0, bdev->open(p));
+    std::vector<uint64_t> wp = bdev->get_zones();
+    bdev->close();
+    delete bdev;
+    auto rel = [&](uint64_t z) { return wp[z] - z * zone_size; };
+    // the zone of the bad object was not reset, the other two were
+    EXPECT_EQ(zone_size, rel(first_zone));
+    EXPECT_EQ(0u, rel(first_zone + 1));
+    EXPECT_EQ(0u, rel(first_zone + 2));
+    // All kept objects but the bad one were written again.  So the cleaner
+    // did work on the zone of the bad object, and moved the rest of it.
+    uint64_t moved = 0;
+    for (uint64_t z = first_zone + 3; z < wp.size(); ++z) {
+      moved += rel(z);
+    }
+    EXPECT_EQ((nobj / 8 - 1) * obj_size, moved);
+  }
+  ASSERT_EQ(0, store->fsck(false));
+
+  // without the injected error the object is what was written
+  SetVal(g_conf(), "bluestore_debug_inject_read_err", "false");
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  verify(true);
+  {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (kept(i)) {
+	t.remove(cid, oid(i));
+      }
+    }
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+// The cleaner on a store that is nearly full.  A zone whose live data does
+// not fit twice into the free space is left alone: nothing of it is moved.
+// It is cleaned once enough of its data is removed.
+TEST_P(StoreTestSpecificAUSize, ZonedCleanerNoSpaceTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  // no cleaning while the store is filled
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0");
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "0.1");
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bstore);
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t conv = bstore->get_bdev()->get_conventional_region_size();
+  const uint64_t nseq = (bstore->get_bdev()->get_size() - conv) / zone_size;
+  const uint64_t obj_size = 4 * 1024 * 1024;
+  if (zone_size > 512 * 1024 * 1024 || zone_size % (8 * obj_size)) {
+    GTEST_SKIP() << "the zone size does not fit this test";
+  }
+  if (conv == 0) {
+    GTEST_SKIP() << "the device has no conventional zones, the first zone"
+		 << " holds more than the objects of this test";
+  }
+  if (nseq < 4 || nseq > 64) {
+    GTEST_SKIP() << "this test fills the device, and " << nseq
+		 << " sequential zones are too few or too many for that";
+  }
+  const unsigned per_zone = zone_size / obj_size;
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto oid = [&](unsigned i) {
+    return ghobject_t(hobject_t(sobject_t("cleaner full " + stringify(i),
+					  CEPH_NOSNAP),
+				"", i * 2654435761u, 555, ""));
+  };
+  // not compressible; one of eight patterns, by the number of the object
+  std::vector<bufferlist> patterns(8);
+  for (unsigned n = 0; n < patterns.size(); ++n) {
+    bufferptr bp(obj_size);
+    std::mt19937_64 rng(n + 1);
+    for (uint64_t off = 0; off < obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    patterns[n].append(bp);
+  }
+  auto content = [&](unsigned i) -> bufferlist& { return patterns[i % 8]; };
+  auto available = [&]() {
+    struct store_statfs_t st;
+    EXPECT_EQ(0, store->statfs(&st));
+    return (uint64_t)st.available;
+  };
+
+  // Fill the store until about one zone is free.  The first per_zone
+  // objects are in the first sequential zone.
+  unsigned nobj = 0;
+  while (available() > zone_size) {
+    ASSERT_LT(nobj, nseq * per_zone);
+    bufferlist bl = content(nobj);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(nobj), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+    ++nobj;
+  }
+  ASSERT_GT(nobj, 2 * per_zone);
+  ch->flush();
+
+  // which objects of the first zone are there
+  std::vector<bool> there(per_zone, true);
+  auto remove_some = [&](unsigned rest) {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < per_zone; ++i) {
+      if (there[i] && i % 4 == rest) {
+	t.remove(cid, oid(i));
+	there[i] = false;
+      }
+    }
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+    ch->flush();
+  };
+  auto verify = [&]() {
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (i < per_zone && !there[i]) {
+	ASSERT_FALSE(store->exists(ch, oid(i)));
+	continue;
+      }
+      if (i >= per_zone && i % 16) {
+	continue;  // a sample of the rest is enough
+      }
+      bufferlist in;
+      r = store->read(ch, oid(i), 0, obj_size, in);
+      ASSERT_EQ((int)obj_size, r) << "object " << i;
+      ASSERT_TRUE(bl_eq(content(i), in)) << "object " << i;
+    }
+  };
+
+  // A quarter of the first zone is dead.  The rest is three quarters of a
+  // zone: it fits once into the free space, but not twice.  So the cleaner
+  // must not start: moving it could stop half way, with less space free
+  // than before.
+  remove_some(0);
+  const uint64_t free_before = available();
+  ASSERT_GE(free_before, zone_size / 4 * 3);
+  ASSERT_LT(free_before, zone_size / 4 * 3 * 2);
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "1");
+  g_conf().apply_changes(nullptr);
+  sleep(3);
+  ASSERT_EQ(free_before, available()) << "the cleaner moved data of a zone"
+				      << " that does not fit twice";
+  verify();
+
+  // Three quarters of the zone are dead.  The rest fits twice now, and a
+  // release in the zone ends the mark: the zone is cleaned and reset.
+  remove_some(1);
+  remove_some(2);
+  bool cleaned = false;
+  for (int i = 0; i < 600 && !cleaned; ++i) {
+    cleaned = available() >= free_before + zone_size / 2;
+    if (!cleaned) {
+      usleep(100000);
+    }
+  }
+  ASSERT_TRUE(cleaned) << "the zone was not cleaned within 60 seconds";
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0");
+  g_conf().apply_changes(nullptr);
+  verify();
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(false));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  verify();
+  for (unsigned i = 0; i < nobj; i += 256) {
+    ObjectStore::Transaction t;
+    for (unsigned k = i; k < std::min(nobj, i + 256); ++k) {
+      if (k >= per_zone || there[k]) {
+	t.remove(cid, oid(k));
+      }
+    }
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  {
+    ObjectStore::Transaction t;
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
 // Many writes smaller than the allocation unit, with holes between them.  On
 // a zoned device a small write cannot go into the unit that holds the data
 // around it, so it has to take that data along to its new unit, or the

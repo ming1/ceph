@@ -744,6 +744,23 @@ void BlueStoreZoned::clean_zone(
 {
   dout(10) << __func__ << " cleaning zone 0x" << std::hex << zone << std::dec << dendl;
 
+  // Moving the live data needs space in other zones, and nothing is kept
+  // back for the cleaner.  A zone that is left half moved has cost space and
+  // given none, so a zone is only started when its live data fits twice.
+  // That is the margin clean_some() asks for per object, so the check there
+  // does not stop a zone that passed here.  It is still an estimate: writes
+  // of clients can take the space in between, and an object can need more
+  // than it has in the zone.
+  if (uint64_t live = a->get_live_bytes(zone);
+      live > 0 && !a->can_allocate(2 * live, bstore->min_alloc_size)) {
+    dout(1) << __func__ << " zone 0x" << std::hex << zone << " has 0x" << live
+	    << " live bytes and there is no space to move them" << std::dec
+	    << dendl;
+    a->mark_zone_no_space(zone);
+    return;
+  }
+  bool no_space = false;
+
   KeyValueDB::Iterator it = bstore->db->get_iterator(PREFIX_ZONED_CL_INFO);
   std::string zone_start;
   get_zone_offset_object_key(zone, 0, ghobject_t(), &zone_start);
@@ -764,7 +781,11 @@ void BlueStoreZoned::clean_zone(
     }
     dout(10) << __func__ << " zone 0x" << std::hex << zone << " offset 0x" << offset
 	     << std::dec << " " << oid << dendl;
-    clean_some(oid, zone);
+    if (clean_some(oid, zone) == -ENOSPC) {
+      // the rest would not fit either, or would only use up what is left
+      no_space = true;
+      break;
+    }
   }
 
   // The relocations above are asynchronous transactions.  Drain them before
@@ -783,7 +804,11 @@ void BlueStoreZoned::clean_zone(
   if (uint64_t live = a->get_live_bytes(zone); live > 0) {
     dout(10) << __func__ << " zone 0x" << std::hex << zone << " still has 0x"
 	     << live << " live bytes" << std::dec << dendl;
-    a->mark_zone_non_cleanable(zone);
+    if (no_space) {
+      a->mark_zone_no_space(zone);
+    } else {
+      a->mark_zone_non_cleanable(zone);
+    }
     return;
   }
 
@@ -801,7 +826,7 @@ void BlueStoreZoned::clean_zone(
   a->reset_zone(zone);
 }
 
-void BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
+int BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
 {
   dout(10) << __func__ << " " << oid << " from zone 0x" << std::hex << zone << std::dec
 	   << dendl;
@@ -816,7 +841,7 @@ void BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
   CollectionRef cref = bstore->_get_collection_by_oid(oid);
   if (!cref) {
     dout(10) << __func__ << " can't find collection for " << oid << dendl;
-    return;
+    return 0;
   }
   Collection *c = cref.get();
   std::unique_lock l2(c->lock);
@@ -824,7 +849,7 @@ void BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
   auto o = c->get_onode(oid, false);
   if (!o) {
     dout(10) << __func__ << " can't find " << oid << dendl;
-    return;
+    return 0;
   }
 
   o->extent_map.fault_range(bstore->db, 0, BlueStore::OBJECT_MAX_SIZE);
@@ -867,11 +892,48 @@ void BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
   if (to_move.empty()) {
     dout(10) << __func__ << " no references to zone 0x" << std::hex << zone
 	     << std::dec << " from " << oid << dendl;
-    return;
+    return 0;
   }
 
   dout(10) << __func__ << " rewriting object extents 0x" << std::hex << to_move
 	   << std::dec << dendl;
+
+  // Everything that can fail comes before the transaction is created: a
+  // transaction that is given up half way stays in its sequencer, and the
+  // writes it did have changed the onode in memory.  An object that is left
+  // where it is keeps its zone from being reset, see clean_zone().
+  //
+  // Space first, as nothing is kept back for the cleaner, and it runs when
+  // space is low.  A write rewrites whole allocation units.  Twice the
+  // data: garbage collection of compressed blobs can rewrite more than what
+  // is written here.
+  const uint64_t au = bstore->min_alloc_size;
+  uint64_t need = 0;
+  for (auto& [offset, length] : to_move) {
+    need += p2roundup<uint64_t>(offset + length, au) - p2align<uint64_t>(offset, au);
+  }
+  auto a = dynamic_cast<ZonedAllocator*>(bstore->alloc);
+  ceph_assert(a);
+  if (!a->can_allocate(2 * need, au)) {
+    dout(1) << __func__ << " " << oid << " no space to move 0x" << std::hex
+	    << need << " bytes out of zone 0x" << zone << std::dec << dendl;
+    return -ENOSPC;
+  }
+  std::map<uint32_t, bufferlist> data;
+  for (auto& [offset, length] : to_move) {
+    int r = bstore->_do_read(c, o, offset, length, data[offset], 0);
+    if (r >= 0 && bstore->_debug_data_eio(oid)) {
+      r = -EIO;
+    }
+    if (r != (int)length) {
+      derr << __func__ << " " << oid << " read 0x" << std::hex << offset << "~"
+	   << length << std::dec << " returned " << r
+	   << ", leaving the object in zone 0x" << std::hex << zone << std::dec
+	   << dendl;
+      return -EIO;
+    }
+  }
+
   OpSequencer *osr = c->osr.get();
   TransContext *txc = bstore->_txc_create(c, osr, nullptr);
 
@@ -881,11 +943,7 @@ void BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
   }
 
   for (auto& [offset, length] : to_move) {
-    bufferlist bl;
-    int r = bstore->_do_read(c, o, offset, length, bl, 0);
-    ceph_assert(r == (int)length);
-
-    r = bstore->_do_write(txc, cref, o, offset, length, bl, 0);
+    int r = bstore->_do_write(txc, cref, o, offset, length, data[offset], 0);
     ceph_assert(r >= 0);
   }
   txc->write_onode(o);
@@ -893,6 +951,7 @@ void BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
   bstore->_txc_write_nodes(txc, txc->t);
   bstore->_txc_finalize_kv(txc, txc->t);
   bstore->_txc_state_proc(txc);
+  return 0;
 }
 
 void BlueStoreZoned::gc_whole_units(

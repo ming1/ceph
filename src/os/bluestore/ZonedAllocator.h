@@ -47,6 +47,11 @@ class ZonedAllocator : public AllocatorBase {
   // is reset, when more space is released in it, or when the cleaner looks
   // for a zone and this one has no live bytes.
   std::set<uint32_t> non_cleanable_zones;
+  // Zones the cleaner left alone because their live data did not fit into
+  // the free space.  Free space only grows when a zone is reset, so a reset
+  // of any zone clears them all.  A release in such a zone clears its mark,
+  // as there is less to move then.
+  std::set<uint32_t> no_space_zones;
 
   inline uint64_t get_offset(uint64_t zone_num) const {
     return zone_num * zone_size + get_write_pointer(zone_num);
@@ -92,6 +97,10 @@ public:
     uint64_t want_size, uint64_t alloc_unit, uint64_t max_alloc_size,
     int64_t hint, PExtentVector *extents) override;
 
+  // True if allocate() would find want_size bytes now.  The zone that is
+  // being cleaned does not count, as in allocate().
+  bool can_allocate(uint64_t want_size, uint64_t alloc_unit);
+
   void release(const interval_set<uint64_t>& release_set) override;
 
   uint64_t get_free() override;
@@ -111,6 +120,11 @@ public:
   void mark_zone_non_cleanable(uint32_t zone) {
     std::scoped_lock l(lock);
     non_cleanable_zones.insert(zone);
+  }
+  // Mark a zone whose live data does not fit into the free space now.
+  void mark_zone_no_space(uint32_t zone) {
+    std::scoped_lock l(lock);
+    no_space_zones.insert(zone);
   }
   // True once free space drops below the over-provisioning threshold; used to
   // gate the cleaner so garbage collection only runs under space pressure

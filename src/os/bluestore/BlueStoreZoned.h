@@ -90,7 +90,9 @@ class BlueStoreZoned {
     ZonedAllocator *a,
     ZonedFreelistManager *f
     );
-  void clean_some(ghobject_t oid, uint32_t zone);
+  /// Move what an object has in a zone to other zones.  0, or an error if
+  /// the object was left where it is: -ENOSPC, -EIO.
+  int clean_some(ghobject_t oid, uint32_t zone);
 
 public:
   explicit BlueStoreZoned(BlueStore *bstore)
@@ -342,7 +344,7 @@ inline void BlueStoreZoned::clean_zone(
   BLUESTORE_ZONED_STUB;
 }
 
-inline void BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
+inline int BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
 {
   BLUESTORE_ZONED_STUB;
 }

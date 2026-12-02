@@ -139,6 +139,28 @@ int64_t ZonedAllocator::allocate(
   return allocated;
 }
 
+bool ZonedAllocator::can_allocate(uint64_t want_size, uint64_t alloc_unit)
+{
+  std::lock_guard l(lock);
+  // the zones and the space that allocate() would use
+  uint64_t avail = 0;
+  uint64_t left = num_zones - first_seq_zone_num;
+  uint64_t zone_num = starting_zone_num;
+  for ( ; left > 0; ++zone_num, --left) {
+    if (zone_num == num_zones) {
+      zone_num = first_seq_zone_num;
+    }
+    if (zone_num == cleaning_zone) {
+      continue;
+    }
+    avail += p2align(get_remaining_space(zone_num), alloc_unit);
+    if (avail >= want_size) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void ZonedAllocator::release(const interval_set<uint64_t>& release_set)
 {
   std::lock_guard l(lock);
@@ -155,6 +177,7 @@ void ZonedAllocator::release(const interval_set<uint64_t>& release_set)
       // not move: let it try this zone again.  This cannot make the cleaner
       // spin, because a new attempt needs a new release in the zone.
       non_cleanable_zones.erase(zone_num);
+      no_space_zones.erase(zone_num);
       length -= num_dead;
       num_dead = std::min(zone_size, length);
     }
@@ -273,6 +296,11 @@ int64_t ZonedAllocator::pick_zone_to_clean(float min_score, uint64_t min_saved)
     if (zone_states[i].num_dead_bytes < min_saved) {
       continue;
     }
+    if (no_space_zones.count(i) && zone_states[i].get_num_live_bytes() > 0) {
+      // its live data did not fit into the free space, and no zone was
+      // reset since
+      continue;
+    }
     if (non_cleanable_zones.count(i)) {
       if (zone_states[i].get_num_live_bytes() > 0) {
 	// a previous cleaning attempt could not fully evacuate this zone
@@ -312,6 +340,8 @@ void ZonedAllocator::reset_zone(uint32_t zone)
   num_sequential_free += zone_states[zone].write_pointer;
   zone_states[zone].reset();
   non_cleanable_zones.erase(zone);
+  // there is more free space now
+  no_space_zones.clear();
 }
 
 bool ZonedAllocator::low_on_space(void)
