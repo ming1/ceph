@@ -38,7 +38,20 @@ HMSMRDevice::HMSMRDevice(CephContext* cct,
 
 bool HMSMRDevice::support(const std::string& path)
 {
-  return zbd_device_is_zoned(path.c_str()) == 1;
+  if (zbd_device_is_zoned(path.c_str()) != 1) {
+    return false;
+  }
+  // Only a host-managed device is handled as zoned.  A host-aware device
+  // takes random writes, and a store on it is a normal one; kernels before
+  // 6.8 report such a device as zoned too.
+  struct zbd_info info;
+  int fd = zbd_open(path.c_str(), O_RDONLY, &info);
+  if (fd < 0) {
+    // _post_open() reports the error
+    return true;
+  }
+  zbd_close(fd);
+  return info.model == ZBD_DM_HOST_MANAGED;
 }
 
 int HMSMRDevice::_post_open()

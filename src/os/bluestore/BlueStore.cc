@@ -11106,9 +11106,15 @@ int BlueStore::_open_super_meta()
       auto p = bl.cbegin();
       decode(zoned.zone_size, p);
       dout(1) << __func__ << " zone_size 0x" << std::hex << zoned.zone_size << std::dec << dendl;
-      ceph_assert(bdev->is_smr());
-    } else {
-      ceph_assert(!bdev->is_smr());
+      if (!bdev->is_smr()) {
+	derr << __func__ << " the store is zoned, but the device is not handled"
+	     << " as a zoned device" << dendl;
+	return -EIO;
+      }
+    } else if (bdev->is_smr()) {
+      derr << __func__ << " the device is a host-managed zoned device, but the"
+	   << " store is not zoned" << dendl;
+      return -EIO;
     }
   }
   {
@@ -11119,9 +11125,14 @@ int BlueStore::_open_super_meta()
       decode(zoned.first_sequential_zone, p);
       dout(1) << __func__ << " first_sequential_zone 0x" << std::hex
 	      << zoned.first_sequential_zone << std::dec << dendl;
-      ceph_assert(bdev->is_smr());
-    } else {
-      ceph_assert(!bdev->is_smr());
+      if (!bdev->is_smr()) {
+	derr << __func__ << " the store is zoned, but the device is not handled"
+	     << " as a zoned device" << dendl;
+	return -EIO;
+      }
+    } else if (bdev->is_smr()) {
+      derr << __func__ << " the store has no first_sequential_zone" << dendl;
+      return -EIO;
     }
   }
 
