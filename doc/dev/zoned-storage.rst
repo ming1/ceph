@@ -19,6 +19,46 @@ drives are high capacity hard drives with the ZBC/ZAC interface.  The longer
 term goal is to support ZNS SSDs, as they become available, as well as overwrite
 workloads.
 
+Current status (restored support)
+---------------------------------
+
+Zoned BlueStore works on host-managed SMR drives.  BlueFS/RocksDB are kept in
+the conventional zones at the start of the drive.
+
+Inline compression is supported on zoned data devices.  Compressed blobs are
+immutable, allocation-unit aligned and garbage-collected, which already matches
+the append-only zoned model, so no on-disk format change is required.  Both
+BlueStore write paths work on zoned devices: the classic path and the newer
+``bluestore_write_v2`` path (which, on sequential zones, appends fresh blobs
+only, writes each allocation unit in full, and maintains the per-zone cleaner
+references the GC relies on).
+
+A write smaller than the allocation unit is not deferred on a zoned device: it
+is one asynchronous write of its own, and the kernel sends the writes of one
+zone to the device one at a time.  A transaction with about as many small writes
+as ``bdev_aio_max_queue_depth`` (1024 by default) is then submitted in many
+parts, and can run out of the retries of ``bdev_aio_submit_retry_max``, which
+aborts the OSD.  Raise ``bdev_aio_max_queue_depth`` for such a workload, 4096
+for example; each block device of each OSD takes that many from the
+``fs.aio-max-nr`` limit of the host.
+
+Space accounting and cleaning
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The space of a removed or overwritten object is *dead*: it counts as used until
+the cleaner has moved the live data out of its zone and reset the zone.  The
+conventional zones always count as used.  The cleaner starts when the free part
+of the sequential zones falls to ``bluestore_zoned_cleaner_min_free_ratio``
+(0.25 by default), so:
+
+- The usage an OSD reports is live plus dead data.  It does not fall right
+  after data is removed, and an OSD that was filled to 75% stays near that.
+- Cleaning starts well before the OSD full ratios (``nearfull_ratio`` is 0.85
+  by default), which also leave the room the cleaner needs to move live data.
+
+A higher ratio reclaims earlier, but moves more live data.  Keep it above the
+free space the full ratios leave.
+
 The first patch in these series enabled writing data to HM-SMR drives.  This
 patch introduces ZonedFreelistManger, a FreelistManager implementation that
 passes enough information to ZonedAllocator to correctly initialize state of

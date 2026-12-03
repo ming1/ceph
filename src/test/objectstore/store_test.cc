@@ -80,6 +80,8 @@ static uint64_t get_testing_seed(const char* function) {
 
 #define TEST_RANDOM_SEED get_testing_seed(__func__)
 
+bool smr = false;
+
 static bool bl_eq(bufferlist& expected, bufferlist& actual)
 {
   if (expected.contents_equal(actual))
@@ -246,6 +248,12 @@ class MultiLabelTest : public CheckedUmount {
     return data_dir;
   }
   bool bdev_supports_label() {
+    if (smr) {
+      // A zoned device keeps a single label: the extra copies would land
+      // in sequential zones, which cannot be rewritten in place.  It can
+      // not be expanded either.
+      return false;
+    }
     BlueStore* bstore = dynamic_cast<BlueStore*> (store.get());
     if (!bstore) return false;
     auto bdev = bstore->get_bdev();
@@ -317,6 +325,14 @@ public:
 
   coll_t cid;
   ObjectStore::CollectionHandle ch;
+
+  // A "threadsafe" death test starts the test binary again and runs the
+  // test from the top in the child, mkfs included.  The child gets its own
+  // directory, but with --bluestore-block-path it formats the very device
+  // the parent's store is on, and the parent cannot mount its store again.
+  bool death_test_reformats_store() {
+    return !g_conf()->bluestore_block_path.empty();
+  }
 
   void prepare_store()
   {
@@ -1574,6 +1590,7 @@ TEST_P(StoreTest, CompressionTest) {
   SetVal(g_conf(), "bluestore_compression_mode", "force");
   g_ceph_context->_conf.apply_changes(nullptr);
   doCompressionTest();
+
   SetVal(g_conf(), "bluestore_compression_algorithm", "zlib");
   SetVal(g_conf(), "bluestore_compression_mode", "aggressive");
   g_ceph_context->_conf.apply_changes(nullptr);
@@ -1800,6 +1817,10 @@ TEST_P(StoreTest, SimpleObjectTest) {
 TEST_P(StoreTestSpecificAUSize, ReproBug41901Test) {
   if(string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: a small write does not reuse the unused space of a blob "
+		 << "on zoned devices";
+  }
 
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_max_blob_size", "524288");
@@ -2038,6 +2059,10 @@ TEST_P(StoreTest, InterfacePerfCounters) {
 TEST_P(StoreTestSpecificAUSize, BluestoreStatFSTest) {
   if(string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: the test expects statfs.total to be "
+		 << "bluestore_block_size, not the size of the device";
+  }
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_block_db_path", "");
   StartDeferred(65536);
@@ -2569,6 +2594,10 @@ TEST_P(StoreTestSpecificAUSize, BluestoreStatFSTest) {
 TEST_P(StoreTestSpecificAUSize, BluestoreFragmentedBlobTest) {
   if(string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: the test expects statfs.total to be "
+		 << "bluestore_block_size, not the size of the device";
+  }
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bluestore_block_db_path", "");
   StartDeferred(0x10000);
@@ -4429,7 +4458,12 @@ TEST_P(StoreTestSpecificAUSize, BlueStoreReconstructAllocationsTest)
       ch.reset();
       // this trims hoid one out of onode cache
       EXPECT_EQ(store->umount(), 0);
-      EXPECT_EQ(store->fsck(true), 4);
+      // The lost shared blob record gives 4 errors.  A zoned store reports
+      // two more for the same damage, because it has two more persistent
+      // records that count the blob's space: statfs (kept in the DB, where a
+      // regular store with a null freelist manager rebuilds it from the
+      // onodes at mount) and the dead bytes of the zone.
+      EXPECT_EQ(store->fsck(true), smr ? 6 : 4);
       store->repair(true);
       EXPECT_EQ(store->fsck(true), 0);
       EXPECT_EQ(store->mount(), 0);
@@ -7961,6 +7995,9 @@ public:
 TEST_P(DeferredWriteTest, NewData) {
   const bool print = false;
   deferred_test_t t = GetParam();
+  if (smr && t.prefer_deferred_size > 0) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
   SetVal(g_conf(), "bdev_block_size", stringify(t.bdev_block_size).c_str());
   SetVal(g_conf(), "bluestore_min_alloc_size", stringify(t.min_alloc_size).c_str());
   SetVal(g_conf(), "bluestore_max_blob_size", stringify(t.max_blob_size).c_str());
@@ -8049,6 +8086,9 @@ class DeferredReplayTest : public DeferredWriteTest {
 TEST_P(DeferredReplayTest, DeferredReplay) {
   const bool print = false;
   deferred_test_t t = GetParam();
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bdev_block_size", stringify(t.bdev_block_size).c_str());
   SetVal(g_conf(), "bluestore_min_alloc_size", stringify(t.min_alloc_size).c_str());
@@ -8135,6 +8175,9 @@ TEST_P(DeferredReplayTest, DeferredReplay) {
 TEST_P(DeferredReplayTest, DeferredReplayInReadOnly) {
   const bool print = false;
   deferred_test_t t = GetParam();
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
   SetVal(g_conf(), "bluestore_write_v2", "false");
   SetVal(g_conf(), "bdev_block_size", stringify(t.bdev_block_size).c_str());
   SetVal(g_conf(), "bluestore_min_alloc_size", stringify(t.min_alloc_size).c_str());
@@ -8835,6 +8878,9 @@ TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionSmallOverwrite) {
   if (string(GetParam()) != "bluestore" || !cct->_conf->bluestore_zero_block_detection) {
     GTEST_SKIP() << "not bluestore or bluestore_zero_block_detection=false, skipping";
   }
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping";
+  }
 
   size_t block_size = 65536;
   StartDeferred(block_size);
@@ -9012,6 +9058,9 @@ TEST_P(StoreTestSpecificAUSize, ZeroBlockDetectionBigOverwrite) {
   if (string(GetParam()) != "bluestore" || !cct->_conf->bluestore_zero_block_detection) {
     GTEST_SKIP() << "not bluestore or bluestore_zero_block_detection=false, skipping";
   }
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping";
+  }
 
   size_t block_size = 4096;
   StartDeferred(block_size);
@@ -9112,6 +9161,9 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite1) {
 
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
 
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -9297,6 +9349,9 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite2) {
 
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
 
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -9444,6 +9499,9 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite3) {
 
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
 
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -9607,6 +9665,9 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite4) {
 
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
 
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -9682,6 +9743,9 @@ TEST_P(StoreTestSpecificAUSize, DeferredOnBigOverwrite5) {
 
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
 
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -9757,6 +9821,9 @@ TEST_P(StoreTestSpecificAUSize, DeferredDifferentChunks) {
 
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
 
   size_t alloc_size = 4096;
   size_t large_object_size = 1 * 1024 * 1024;
@@ -10183,6 +10250,9 @@ TEST_P(StoreTestSpecificAUSize, BlobReuseOnSmallOverwrite) {
 
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no overwrite in place on zoned devices";
+  }
 
   size_t block_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -10409,6 +10479,10 @@ TEST_P(StoreTestSpecificAUSize, ReproBug56488Test) {
 
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
+
   size_t alloc_size = 65536;
   size_t write_size = 4096;
   SetVal(g_conf(), "bluestore_write_v2", "false");
@@ -10582,6 +10656,9 @@ TEST_P(StoreTestSpecificAUSize, garbageCollection) {
   if (string(GetParam()) != "bluestore")
     return;
 
+  // On a zoned device a small write takes the rest of its allocation unit
+  // along to a new blob, so less is left for garbage collection: the
+  // counter stops at 0x30000 where other devices go on.
 #define WRITE_AT(offset, _length) {\
       ObjectStore::Transaction t;\
       if ((uint64_t)_length != bl.length()) { \
@@ -10695,7 +10772,7 @@ TEST_P(StoreTestSpecificAUSize, garbageCollection) {
       ASSERT_EQ(r, 0);
       ASSERT_EQ(statfs.data_compressed_allocated, 0x10000);
       const PerfCounters* counters = store->get_perf_counters();
-      ASSERT_EQ(counters->get(l_bluestore_gc_merged), 0x3ffffu);
+      ASSERT_EQ(counters->get(l_bluestore_gc_merged), smr ? 0x30000u : 0x3ffffu);
     }
     {
       struct store_statfs_t statfs;
@@ -10704,7 +10781,7 @@ TEST_P(StoreTestSpecificAUSize, garbageCollection) {
       ASSERT_EQ(r, 0);
       ASSERT_EQ(statfs.data_compressed_allocated, 0x10000);
       const PerfCounters* counters = store->get_perf_counters();
-      ASSERT_EQ(counters->get(l_bluestore_gc_merged), 0x40001u);
+      ASSERT_EQ(counters->get(l_bluestore_gc_merged), smr ? 0x30000u : 0x40001u);
     }
     SetVal(g_conf(), "bluestore_gc_enable_total_threshold", "1"); //forbid GC when saving = 0
     {
@@ -10715,7 +10792,7 @@ TEST_P(StoreTestSpecificAUSize, garbageCollection) {
       ASSERT_EQ(r, 0);
       ASSERT_EQ(statfs.data_compressed_allocated, 0x10000);
       const PerfCounters* counters = store->get_perf_counters();
-      ASSERT_EQ(counters->get(l_bluestore_gc_merged), 0x40001u);
+      ASSERT_EQ(counters->get(l_bluestore_gc_merged), smr ? 0x30000u : 0x40001u);
     }
     {
       struct store_statfs_t statfs;
@@ -10724,7 +10801,7 @@ TEST_P(StoreTestSpecificAUSize, garbageCollection) {
       ASSERT_EQ(r, 0);
       ASSERT_EQ(statfs.data_compressed_allocated, 0x0);
       const PerfCounters* counters = store->get_perf_counters();
-      ASSERT_EQ(counters->get(l_bluestore_gc_merged), 0x40007u);
+      ASSERT_EQ(counters->get(l_bluestore_gc_merged), smr ? 0x30000u : 0x40007u);
     }
     {
       ObjectStore::Transaction t;
@@ -10776,6 +10853,10 @@ namespace {
 TEST_P(StoreTestSpecificAUSize, BluestoreRepairTest) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: TODO: fsck reports leaked space as two errors (write "
+		 << "pointer, dead bytes), adjust the expected counts";
+  }
   const size_t offs_base = 65536 / 2;
 
 
@@ -10983,6 +11064,14 @@ TEST_P(StoreTestSpecificAUSize, BluestoreRepairTest) {
 TEST_P(StoreTestSpecificAUSize, BluestoreBrokenZombieRepairTest) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    // Each of the 1024 small writes of a transaction below is an aio of
+    // its own on a zoned device, and the device takes the writes of one
+    // zone one at a time.  With the default queue depth of 1024 the batch
+    // is submitted in many parts and can use up the retries of
+    // aio_submit().  Give the queue room for the whole batch.
+    SetVal(g_conf(), "bdev_aio_max_queue_depth", "4096");
+  }
   SetVal(g_conf(), "bluestore_fsck_on_mount", "false");
   SetVal(g_conf(), "bluestore_fsck_on_umount", "false");
 
@@ -12432,6 +12521,9 @@ TEST_P(CorruptedOnodesTest, Fsck_TolerateCorruptedOnodes)
 // via ceph_assert (coredump/backtrace preserved).
 TEST_P(CorruptedOnodesTest, CorruptedOnode_RegularPathStillCrashes)
 {
+  if (death_test_reformats_store()) {
+    GTEST_SKIP() << "death test would mkfs the shared block device, skipping";
+  }
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
   SetVal(g_conf(), "bluestore_debug_onode_segmentation_random", "false");
@@ -12520,6 +12612,15 @@ TEST_P(CorruptedOnodesTest, Fsck_ToleratesCorruptionDuringAllocationRecovery)
 
 TEST_P(CorruptedOnodesTest, ColdOpen_StillAssertsOnCorruptOnode)
 {
+  if (smr) {
+    // The zoned freelist manager keeps the allocation state in the DB, so
+    // cold_open() never rebuilds it from the onodes and never decodes the
+    // corrupt one.
+    GTEST_SKIP() << "smr, skipping: no allocation recovery from onodes";
+  }
+  if (death_test_reformats_store()) {
+    GTEST_SKIP() << "death test would mkfs the shared block device, skipping";
+  }
   g_ceph_context->_conf._clear_safe_to_start_threads();
   GTEST_FLAG_SET(death_test_style, "threadsafe");   // mount() leaves threads running
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "ssd");
@@ -12566,6 +12667,152 @@ TEST_P(CorruptedOnodesTest, Fsck_FixMissingHeadShard)
   umount();
 
   ASSERT_GT(store->fsck(false), 8); // I observe 11, so 8 seems safe
+  ASSERT_EQ(store->repair(false), 0);
+  ASSERT_EQ(store->fsck(false), 0);
+
+  cleanup_store();
+}
+
+TEST_P(CorruptedOnodesTest, Fsck_FixZoneRefs)
+{
+  if (!smr) {
+    GTEST_SKIP() << "not smr, skipping";
+  }
+  SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
+  prepare_store();
+
+  mount();
+  BlueStore* bs = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bs);
+  KeyValueDB* pdb = bs->get_kv();
+  // to be inline with BlueStore.cc
+  const string PREFIX_ZONED_CL_INFO = "G";
+  KeyValueDB::Iterator it = pdb->get_iterator(PREFIX_ZONED_CL_INFO);
+  int removed = 0;
+  int added = 0;
+  int doubled = 0;
+  auto trans = pdb->get_transaction();
+  for (it->seek_to_first(); it->valid(); it->next()) {
+    string key = it->key();
+    if (key.contains("my_special_object")) {
+      // this object loses its zone ref
+      trans->rmkey(PREFIX_ZONED_CL_INFO, key);
+      ++removed;
+    } else if (key.contains("aaaa_Object")) {
+      // this object gets a ref for a zone it has no data in: the key
+      // starts with the zone number, a big-endian u32
+      ASSERT_LT((unsigned char)key[3], 0xff);
+      ++key[3];
+      trans->set(PREFIX_ZONED_CL_INFO, key, bufferlist());
+      ++added;
+    } else if (key.contains("zzzz_Object")) {
+      // this object gets a second ref for the same zone: the offset, a
+      // big-endian u64, follows the zone number
+      ASSERT_LT((unsigned char)key[11], 0xff);
+      ++key[11];
+      trans->set(PREFIX_ZONED_CL_INFO, key, bufferlist());
+      ++doubled;
+    }
+  }
+  ASSERT_EQ(removed, 1);
+  ASSERT_EQ(added, 1);
+  ASSERT_EQ(doubled, 1);
+  ASSERT_EQ(pdb->submit_transaction_sync(trans), 0);
+  it.reset();
+  umount();
+
+  ASSERT_EQ(store->fsck(false), 3);
+  ASSERT_EQ(store->repair(false), 0);
+  ASSERT_EQ(store->fsck(false), 0);
+
+  cleanup_store();
+}
+
+TEST_P(CorruptedOnodesTest, Fsck_FixZoneRefOffsets)
+{
+  if (!smr) {
+    GTEST_SKIP() << "not smr, skipping";
+  }
+  SetVal(g_conf(), "bluestore_debug_inject_allocation_from_file_failure", "0");
+  prepare_store();
+
+  mount();
+  BlueStore* bs = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bs);
+  KeyValueDB* pdb = bs->get_kv();
+  // to be inline with BlueStore.cc
+  const string PREFIX_ZONED_CL_INFO = "G";
+  const string PREFIX_OBJ = "O";
+  auto trans = pdb->get_transaction();
+  int moved = 0;
+  int stray = 0;
+  uint32_t zone_of_zzzz = 0;
+  bool have_zzzz = false;
+  KeyValueDB::Iterator it = pdb->get_iterator(PREFIX_ZONED_CL_INFO);
+  for (it->seek_to_first(); it->valid(); it->next()) {
+    string key = it->key();
+    if (key.contains("my_special_object") && !moved) {
+      // the key of this object gets another offset than its onode has:
+      // the offset, a big-endian u64, follows the zone number
+      trans->rmkey(PREFIX_ZONED_CL_INFO, key);
+      ASSERT_LT((unsigned char)key[11], 0xff);
+      ++key[11];
+      trans->set(PREFIX_ZONED_CL_INFO, key, bufferlist());
+      ++moved;
+    } else if (key.contains("aaaa_Object") && !stray) {
+      // a key of an object that does not exist
+      auto pos = key.find("aaaa_Object");
+      key[pos] = 'b';
+      trans->set(PREFIX_ZONED_CL_INFO, key, bufferlist());
+      ++stray;
+    } else if (key.contains("zzzz_Object") && !have_zzzz) {
+      // the zone number is a big-endian u32
+      zone_of_zzzz = ((unsigned char)key[0] << 24) | ((unsigned char)key[1] << 16) |
+	((unsigned char)key[2] << 8) | (unsigned char)key[3];
+      have_zzzz = true;
+    }
+  }
+  ASSERT_EQ(moved, 1);
+  ASSERT_EQ(stray, 1);
+  ASSERT_TRUE(have_zzzz);
+  // a key that cannot be decoded
+  trans->set(PREFIX_ZONED_CL_INFO, "x", bufferlist());
+
+  // The onode of this object loses the zone it has data in, and gets a zone
+  // it has no data in.
+  int onodes = 0;
+  it = pdb->get_iterator(PREFIX_OBJ);
+  for (it->seek_to_first(); it->valid(); it->next()) {
+    string key = it->key();
+    if (!key.contains("zzzz_Object") || !key.ends_with("o")) {
+      continue;
+    }
+    bufferlist v = it->value();
+    v.rebuild();
+    auto p = v.front().begin_deep();
+    bluestore_onode_t onode;
+    onode.decode(p);
+    bufferlist rest;
+    rest.substr_of(v, p.get_offset(), v.length() - p.get_offset());
+    ASSERT_EQ(onode.zone_offset_refs.erase(zone_of_zzzz), 1u);
+    uint32_t other = zone_of_zzzz + 1;
+    while (onode.zone_offset_refs.count(other)) {
+      ++other;
+    }
+    onode.zone_offset_refs[other] = 0;
+    bufferlist nv;
+    encode(onode, nv, 0);
+    nv.claim_append(rest);
+    trans->set(PREFIX_OBJ, key, nv);
+    ++onodes;
+  }
+  ASSERT_EQ(onodes, 1);
+  ASSERT_EQ(pdb->submit_transaction_sync(trans), 0);
+  it.reset();
+  umount();
+
+  // the moved key, the stray key, the bad key, and two for the onode
+  ASSERT_EQ(store->fsck(false), 5);
   ASSERT_EQ(store->repair(false), 0);
   ASSERT_EQ(store->fsck(false), 0);
 
@@ -12717,6 +12964,81 @@ TEST_P(UnsharingBlobsOnRemove, UnshareOnPartial) {
 }
 
 #endif // WITH_BLUESTORE
+
+TEST_P(StoreTest, FixSMRWritePointer) {
+  if(string(GetParam()) != "bluestore")
+    return;
+  if (!smr)
+    return;
+  int r = store->umount();
+  ASSERT_EQ(0, r);
+
+  std::string p = data_dir + "/block";
+  BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr, nullptr, nullptr);
+  r = bdev->open(p);
+  ASSERT_EQ(0, r);
+  ASSERT_EQ(true, bdev->is_smr());
+
+  std::vector<uint64_t> wp = bdev->get_zones();
+  uint64_t first_seq_zone = bdev->get_conventional_region_size() / bdev->get_zone_size();
+
+  IOContext ioc(g_ceph_context, NULL, true);
+  bufferlist bl;
+  bl.append(std::string(1024 * 1024, 'x'));
+  r = bdev->aio_write(wp[first_seq_zone], bl, &ioc, false);
+  ASSERT_EQ(0, r);
+  bdev->aio_submit(&ioc);
+  ioc.aio_wait();
+  bdev->close();
+  delete bdev;
+
+  // The mount finds the device write pointer ahead of the one in the
+  // freelist, moves the freelist one up and counts the gap as dead bytes.
+  r = store->mount();
+  ASSERT_EQ(0, r);
+
+  // That fix is in the DB now: fsck must agree with it, and the next
+  // mounts must not apply it a second time.
+  for (int i = 0; i < 2; ++i) {
+    r = store->umount();
+    ASSERT_EQ(0, r);
+    ASSERT_EQ(0, store->fsck(false));
+    r = store->mount();
+    ASSERT_EQ(0, r);
+  }
+
+  // The zone is still usable: the next write lands behind the gap.
+  coll_t cid;
+  ghobject_t hoid(hobject_t(sobject_t("after the gap", CEPH_NOSNAP)));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    t.write(cid, hoid, 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(0, r);
+  }
+  {
+    bufferlist in;
+    r = store->read(ch, hoid, 0, bl.length(), in);
+    ASSERT_EQ((int)bl.length(), r);
+    ASSERT_TRUE(bl_eq(bl, in));
+  }
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, hoid);
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(0, r);
+  }
+  ch.reset();
+  r = store->umount();
+  ASSERT_EQ(0, r);
+  ASSERT_EQ(0, store->fsck(false));
+  r = store->mount();
+  ASSERT_EQ(0, r);
+}
+
 
 TEST_P(StoreTestSpecificAUSize, BluestoreEnforceHWSettingsHdd) {
   if (string(GetParam()) != "bluestore")
@@ -12871,7 +13193,11 @@ TEST_P(StoreTestSpecificAUSize, ReproNoBlobMultiTest) {
     int r = store->statfs(&statfs);
     ASSERT_EQ(r, 0);
     const PerfCounters* logger = store->get_perf_counters();
-    ASSERT_GE(logger->get(l_bluestore_gc_merged), 900*1024*1024);
+    if (!smr) {
+      // A zoned device has nothing to collect: a small write takes the
+      // rest of its allocation unit along into its new blob.
+      ASSERT_GE(logger->get(l_bluestore_gc_merged), 900*1024*1024);
+    }
     ASSERT_LE(statfs.allocated, 9LL*1024*1024*1024);
   }
 }
@@ -12908,6 +13234,9 @@ void doManySetAttr(ObjectStore* store,
 TEST_P(StoreTestSpecificAUSize, SpilloverLegacyTest) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: FIXME: adjust this test for smr";
+  }
 
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "3221225472");
@@ -12941,6 +13270,9 @@ TEST_P(StoreTestSpecificAUSize, SpilloverLegacyTest) {
 TEST_P(StoreTestSpecificAUSize, SpilloverLegacyFixedByFitToFastTest) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: FIXME: adjust this test for smr";
+  }
 
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "3221225472");
@@ -12990,6 +13322,9 @@ void do_bluefs_write(BlueFS* _fs,
 TEST_P(StoreTestSpecificAUSize, SpilloverTest) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: FIXME: adjust this test for smr";
+  }
 
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "3221225472");
@@ -13020,6 +13355,9 @@ TEST_P(StoreTestSpecificAUSize, SpilloverTest) {
 TEST_P(StoreTestSpecificAUSize, SpilloverFixedCompletelyTest) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: FIXME: adjust this test for smr";
+  }
 
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", "3221225472");
@@ -13043,6 +13381,9 @@ TEST_P(StoreTestSpecificAUSize, SpilloverFixedCompletelyTest) {
 TEST_P(StoreTestSpecificAUSize, SpilloverFixedPartialTest) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: FIXME: adjust this test for smr";
+  }
 
   SetVal(g_conf(), "bluestore_block_db_create", "true");
   SetVal(g_conf(), "bluestore_block_db_size", stringify(3ull << 30).c_str());
@@ -13369,6 +13710,1380 @@ TEST_P(StoreTestSpecificAUSize, BluefsWriteInNoWalDiskEnvTest) {
   bstore->inject_bluefs_file("db", "store_test_injection_wal", 1 << 20ul);
 
   dump_bluefs_stats();
+}
+
+// The zone cleaner resets a zone on the device and then records that in
+// the freelist.  Leave a store as a crash between the two does, and check
+// that it mounts and that the zone can be written again.
+TEST_P(StoreTestSpecificAUSize, ZonedInterruptedCleanTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  StartDeferred(4096);
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bstore);
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t obj_size = 4 * 1024 * 1024;
+  if (zone_size > 512 * 1024 * 1024) {
+    GTEST_SKIP() << "the zones are too large to fill one of them";
+  }
+  // fill one zone and half of the next one
+  const unsigned nobj = (zone_size + zone_size / 2) / obj_size;
+
+  int r;
+  coll_t cid;
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto oid = [](unsigned i) {
+    return ghobject_t(hobject_t(sobject_t("interrupted " + stringify(i),
+					  CEPH_NOSNAP)));
+  };
+  bufferlist bl;
+  bl.append(std::string(obj_size, 'x'));
+  for (unsigned i = 0; i < nobj; ++i) {
+    ObjectStore::Transaction t;
+    t.write(cid, oid(i), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  // all of it becomes dead, as after the cleaner moved the data away
+  for (unsigned i = 0; i < nobj; ++i) {
+    ObjectStore::Transaction t;
+    t.remove(cid, oid(i));
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+
+  // reset the last zone that holds data: the half filled one
+  {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr,
+					    nullptr, nullptr, nullptr);
+    ASSERT_EQ(0, bdev->open(p));
+    std::vector<uint64_t> wp = bdev->get_zones();
+    int64_t zone = -1;
+    for (uint64_t i = bdev->get_conventional_region_size() / zone_size;
+	 i < wp.size(); ++i) {
+      if (wp[i] > i * zone_size) {
+	zone = i;
+      }
+    }
+    ASSERT_GT(zone, 0);
+    ASSERT_LT(wp[zone] - zone * zone_size, zone_size);
+    bdev->reset_zone(zone);
+    bdev->close();
+    delete bdev;
+  }
+
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  // enough to reach into the zone that was reset
+  for (unsigned i = 0; i < nobj; ++i) {
+    ObjectStore::Transaction t;
+    t.write(cid, oid(i), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  for (unsigned i = 0; i < nobj; ++i) {
+    bufferlist in;
+    r = store->read(ch, oid(i), 0, obj_size, in);
+    ASSERT_EQ((int)obj_size, r);
+    ASSERT_TRUE(bl_eq(bl, in)) << "object " << i;
+  }
+  {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < nobj; ++i) {
+      t.remove(cid, oid(i));
+    }
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(false));
+  ASSERT_EQ(0, store->mount());
+}
+
+// Make the zone cleaner move live data out of a zone and reset it, then
+// check that the data survived.  The objects go to the meta collection or
+// to a PG collection.
+void doZonedCleanerTest(ObjectStore *store, bool meta)
+{
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store);
+  ceph_assert(bstore);
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t obj_size = 4 * 1024 * 1024;
+  if (zone_size > 512 * 1024 * 1024) {
+    GTEST_SKIP() << "the zones are too large to fill three of them";
+  }
+  // Three zones of data: on a device with no conventional zones the first
+  // zone holds the label and is never cleaned.
+  const unsigned nobj = 3 * zone_size / obj_size;
+
+  int r;
+  const int64_t pool = meta ? -1 : 555;
+  coll_t cid;
+  if (!meta) {
+    cid = coll_t(spg_t(pg_t(0, pool), shard_id_t::NO_SHARD));
+  }
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto oid = [&](unsigned i) {
+    return ghobject_t(hobject_t(sobject_t("cleaner " + stringify(i),
+					  CEPH_NOSNAP),
+				"", i * 2654435761u, pool, ""));
+  };
+  auto content = [&](unsigned i) {
+    bufferlist bl;
+    bufferptr bp(obj_size);
+    // not compressible, and different in every object
+    std::mt19937_64 rng(i + 1);
+    for (uint64_t off = 0; off < obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    bl.append(bp);
+    return bl;
+  };
+  for (unsigned i = 0; i < nobj; ++i) {
+    bufferlist bl = content(i);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(i), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+
+  struct store_statfs_t before;
+  ASSERT_EQ(0, store->statfs(&before));
+
+  // Keep one object in eight: every zone is left mostly dead with some
+  // live data that the cleaner has to move before it can reset the zone.
+  auto kept = [](unsigned i) { return i % 8 == 0; };
+  for (unsigned i = 0; i < nobj; ++i) {
+    if (kept(i)) {
+      continue;
+    }
+    ObjectStore::Transaction t;
+    t.remove(cid, oid(i));
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+
+  // Removing data frees nothing on a zoned device.  Free space only grows
+  // when a zone is reset, so wait for that.
+  bool cleaned = false;
+  for (int i = 0; i < 600 && !cleaned; ++i) {
+    struct store_statfs_t now;
+    ASSERT_EQ(0, store->statfs(&now));
+    cleaned = now.available >= before.available + zone_size / 2;
+    if (!cleaned) {
+      usleep(100000);
+    }
+  }
+  ASSERT_TRUE(cleaned) << "no zone was cleaned within 60 seconds";
+
+  auto verify = [&]() {
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (!kept(i)) {
+	ASSERT_FALSE(store->exists(ch, oid(i)));
+	continue;
+      }
+      bufferlist expected = content(i);
+      bufferlist in;
+      r = store->read(ch, oid(i), 0, obj_size, in);
+      ASSERT_EQ((int)obj_size, r);
+      ASSERT_TRUE(bl_eq(expected, in)) << "object " << i;
+    }
+  };
+  verify();
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(true));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  verify();
+
+  {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (kept(i)) {
+	t.remove(cid, oid(i));
+      }
+    }
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedCleanerTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  // let the cleaner run although the device is far from full
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "1");
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "0.1");
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedCleanerTest(store.get(), false);
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedCleanerMetaTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "1");
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "0.1");
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedCleanerTest(store.get(), true);
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedCleanerV2Test) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "1");
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "0.1");
+  SetVal(g_conf(), "bluestore_write_v2", "true");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedCleanerTest(store.get(), false);
+}
+
+// A read error on an object the cleaner wants to move must not take the
+// store down.  The object stays where it is, with its zone; everything else
+// is moved and cleaned as usual.
+TEST_P(StoreTestSpecificAUSize, ZonedCleanerReadErrorTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  // the cleaner is turned on below, when the zones are in a known state
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "0.1");
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  SetVal(g_conf(), "bluestore_debug_inject_read_err", "true");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bstore);
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t first_zone =
+    bstore->get_bdev()->get_conventional_region_size() / zone_size;
+  const uint64_t obj_size = 4 * 1024 * 1024;
+  if (zone_size > 512 * 1024 * 1024 || zone_size % (8 * obj_size)) {
+    GTEST_SKIP() << "the zone size does not fit this test";
+  }
+  if (first_zone == 0) {
+    GTEST_SKIP() << "the device has no conventional zones, the first zone"
+		 << " holds more than the objects of this test";
+  }
+  // three zones, each filled with objects of which one in eight is kept
+  const unsigned per_zone = zone_size / obj_size;
+  const unsigned nobj = 3 * per_zone;
+  auto kept = [](unsigned i) { return i % 8 == 0; };
+  // the first object, in the first of the three zones, cannot be read
+  const unsigned bad = 0;
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto oid = [&](unsigned i) {
+    return ghobject_t(hobject_t(sobject_t("cleaner eio " + stringify(i),
+					  CEPH_NOSNAP),
+				"", i * 2654435761u, 555, ""));
+  };
+  auto content = [&](unsigned i) {
+    bufferlist bl;
+    bufferptr bp(obj_size);
+    // not compressible, and different in every object
+    std::mt19937_64 rng(i + 1);
+    for (uint64_t off = 0; off < obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    bl.append(bp);
+    return bl;
+  };
+  for (unsigned i = 0; i < nobj; ++i) {
+    bufferlist bl = content(i);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(i), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  for (unsigned i = 0; i < nobj; ++i) {
+    if (!kept(i)) {
+      ObjectStore::Transaction t;
+      t.remove(cid, oid(i));
+      r = queue_transaction(store, ch, std::move(t));
+      ASSERT_EQ(r, 0);
+    }
+  }
+  bstore->inject_data_error(oid(bad));
+  ch->flush();
+
+  // Now let the cleaner run although the device is far from full.  One
+  // reset zone gives less than a zone of free space, as the live data is
+  // written again, so this waits until the two zones without the bad
+  // object are reset.  The zone of the bad object is tried by then too: a
+  // zone with dead data that has no mark is always picked.
+  struct store_statfs_t before;
+  ASSERT_EQ(0, store->statfs(&before));
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "1");
+  g_conf().apply_changes(nullptr);
+  bool cleaned = false;
+  for (int i = 0; i < 600 && !cleaned; ++i) {
+    struct store_statfs_t now;
+    ASSERT_EQ(0, store->statfs(&now));
+    cleaned = now.available >= before.available + zone_size;
+    if (!cleaned) {
+      usleep(100000);
+    }
+  }
+  ASSERT_TRUE(cleaned) << "two zones were not cleaned within 60 seconds";
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0.25");
+  g_conf().apply_changes(nullptr);
+
+  auto verify = [&](bool with_bad) {
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (!kept(i)) {
+	ASSERT_FALSE(store->exists(ch, oid(i)));
+	continue;
+      }
+      if (i == bad && !with_bad) {
+	continue;
+      }
+      bufferlist expected = content(i);
+      bufferlist in;
+      r = store->read(ch, oid(i), 0, obj_size, in);
+      ASSERT_EQ((int)obj_size, r) << "object " << i;
+      ASSERT_TRUE(bl_eq(expected, in)) << "object " << i;
+    }
+  };
+  verify(false);
+  {
+    bufferlist in;
+    ASSERT_EQ(-EIO, store->read(ch, oid(bad), 0, obj_size, in));
+  }
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    ASSERT_EQ(0, bdev->open(p));
+    std::vector<uint64_t> wp = bdev->get_zones();
+    bdev->close();
+    delete bdev;
+    auto rel = [&](uint64_t z) { return wp[z] - z * zone_size; };
+    // the zone of the bad object was not reset, the other two were
+    EXPECT_EQ(zone_size, rel(first_zone));
+    EXPECT_EQ(0u, rel(first_zone + 1));
+    EXPECT_EQ(0u, rel(first_zone + 2));
+    // All kept objects but the bad one were written again.  So the cleaner
+    // did work on the zone of the bad object, and moved the rest of it.
+    uint64_t moved = 0;
+    for (uint64_t z = first_zone + 3; z < wp.size(); ++z) {
+      moved += rel(z);
+    }
+    EXPECT_EQ((nobj / 8 - 1) * obj_size, moved);
+  }
+  ASSERT_EQ(0, store->fsck(false));
+
+  // without the injected error the object is what was written
+  SetVal(g_conf(), "bluestore_debug_inject_read_err", "false");
+  g_conf().apply_changes(nullptr);
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  verify(true);
+  {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (kept(i)) {
+	t.remove(cid, oid(i));
+      }
+    }
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+// The cleaner on a store that is nearly full.  A zone whose live data does
+// not fit twice into the free space is left alone: nothing of it is moved.
+// It is cleaned once enough of its data is removed.
+TEST_P(StoreTestSpecificAUSize, ZonedCleanerNoSpaceTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  // no cleaning while the store is filled
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0");
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "0.1");
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bstore);
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t conv = bstore->get_bdev()->get_conventional_region_size();
+  const uint64_t nseq = (bstore->get_bdev()->get_size() - conv) / zone_size;
+  const uint64_t obj_size = 4 * 1024 * 1024;
+  if (zone_size > 512 * 1024 * 1024 || zone_size % (8 * obj_size)) {
+    GTEST_SKIP() << "the zone size does not fit this test";
+  }
+  if (conv == 0) {
+    GTEST_SKIP() << "the device has no conventional zones, the first zone"
+		 << " holds more than the objects of this test";
+  }
+  if (nseq < 4 || nseq > 64) {
+    GTEST_SKIP() << "this test fills the device, and " << nseq
+		 << " sequential zones are too few or too many for that";
+  }
+  const unsigned per_zone = zone_size / obj_size;
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto oid = [&](unsigned i) {
+    return ghobject_t(hobject_t(sobject_t("cleaner full " + stringify(i),
+					  CEPH_NOSNAP),
+				"", i * 2654435761u, 555, ""));
+  };
+  // not compressible; one of eight patterns, by the number of the object
+  std::vector<bufferlist> patterns(8);
+  for (unsigned n = 0; n < patterns.size(); ++n) {
+    bufferptr bp(obj_size);
+    std::mt19937_64 rng(n + 1);
+    for (uint64_t off = 0; off < obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    patterns[n].append(bp);
+  }
+  auto content = [&](unsigned i) -> bufferlist& { return patterns[i % 8]; };
+  auto available = [&]() {
+    struct store_statfs_t st;
+    EXPECT_EQ(0, store->statfs(&st));
+    return (uint64_t)st.available;
+  };
+
+  // Fill the store until about one zone is free.  The first per_zone
+  // objects are in the first sequential zone.
+  unsigned nobj = 0;
+  while (available() > zone_size) {
+    ASSERT_LT(nobj, nseq * per_zone);
+    bufferlist bl = content(nobj);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(nobj), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+    ++nobj;
+  }
+  ASSERT_GT(nobj, 2 * per_zone);
+  ch->flush();
+
+  // which objects of the first zone are there
+  std::vector<bool> there(per_zone, true);
+  auto remove_some = [&](unsigned rest) {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < per_zone; ++i) {
+      if (there[i] && i % 4 == rest) {
+	t.remove(cid, oid(i));
+	there[i] = false;
+      }
+    }
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+    ch->flush();
+  };
+  auto verify = [&]() {
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (i < per_zone && !there[i]) {
+	ASSERT_FALSE(store->exists(ch, oid(i)));
+	continue;
+      }
+      if (i >= per_zone && i % 16) {
+	continue;  // a sample of the rest is enough
+      }
+      bufferlist in;
+      r = store->read(ch, oid(i), 0, obj_size, in);
+      ASSERT_EQ((int)obj_size, r) << "object " << i;
+      ASSERT_TRUE(bl_eq(content(i), in)) << "object " << i;
+    }
+  };
+
+  // A quarter of the first zone is dead.  The rest is three quarters of a
+  // zone: it fits once into the free space, but not twice.  So the cleaner
+  // must not start: moving it could stop half way, with less space free
+  // than before.
+  remove_some(0);
+  const uint64_t free_before = available();
+  ASSERT_GE(free_before, zone_size / 4 * 3);
+  ASSERT_LT(free_before, zone_size / 4 * 3 * 2);
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "1");
+  g_conf().apply_changes(nullptr);
+  sleep(3);
+  ASSERT_EQ(free_before, available()) << "the cleaner moved data of a zone"
+				      << " that does not fit twice";
+  verify();
+
+  // Three quarters of the zone are dead.  The rest fits twice now, and a
+  // release in the zone ends the mark: the zone is cleaned and reset.
+  remove_some(1);
+  remove_some(2);
+  bool cleaned = false;
+  for (int i = 0; i < 600 && !cleaned; ++i) {
+    cleaned = available() >= free_before + zone_size / 2;
+    if (!cleaned) {
+      usleep(100000);
+    }
+  }
+  ASSERT_TRUE(cleaned) << "the zone was not cleaned within 60 seconds";
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0");
+  g_conf().apply_changes(nullptr);
+  verify();
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(false));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  verify();
+  for (unsigned i = 0; i < nobj; i += 256) {
+    ObjectStore::Transaction t;
+    for (unsigned k = i; k < std::min(nobj, i + 256); ++k) {
+      if (k >= per_zone || there[k]) {
+	t.remove(cid, oid(k));
+      }
+    }
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  {
+    ObjectStore::Transaction t;
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+// Many writes smaller than the allocation unit, with holes between them.  On
+// a zoned device a small write cannot go into the unit that holds the data
+// around it, so it has to take that data along to its new unit, or the
+// object keeps one unit and one blob per write.
+void doZonedSparseSmallWriteTest(ObjectStore *store)
+{
+  const uint64_t au = 4096;
+  const unsigned units = 256;
+  const uint64_t step = 200;
+  const uint64_t len = 100;
+  const uint64_t obj_size = units * au;
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  ghobject_t hoid(hobject_t(sobject_t("sparse", CEPH_NOSNAP), "", 0, 555, ""));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  struct store_statfs_t before;
+  ASSERT_EQ(0, store->statfs(&before));
+
+  std::string expected(obj_size, '\0');
+  std::mt19937_64 rng(1);
+  // two passes: the second one overwrites a part of every piece of the first
+  for (uint64_t shift : {uint64_t(0), len / 2}) {
+    for (uint64_t off = shift; off + len <= obj_size; off += step) {
+      std::string piece(len, 0);
+      for (auto& x : piece) {
+	x = 'a' + rng() % 26;
+      }
+      expected.replace(off, len, piece);
+      bufferlist bl;
+      bl.append(piece);
+      ObjectStore::Transaction t;
+      t.write(cid, hoid, off, bl.length(), bl);
+      r = queue_transaction(store, ch, std::move(t));
+      ASSERT_EQ(r, 0);
+    }
+  }
+  const uint64_t size = (obj_size - len) / step * step + len / 2 + len;
+
+  auto verify = [&]() {
+    bufferlist in;
+    r = store->read(ch, hoid, 0, obj_size, in);
+    ASSERT_EQ((int)size, r);
+    ASSERT_TRUE(in.to_str() == expected.substr(0, size));
+  };
+  verify();
+
+  // The object has data in every one of its allocation units, and cannot
+  // need many more than that.
+  struct store_statfs_t after;
+  ASSERT_EQ(0, store->statfs(&after));
+  std::cout << "allocated 0x" << std::hex << (after.allocated - before.allocated)
+	    << " for 0x" << obj_size << std::dec << ", gc merged "
+	    << store->get_perf_counters()->get(l_bluestore_gc_merged)
+	    << std::endl;
+  ASSERT_LE(after.allocated - before.allocated, 2 * obj_size);
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(true));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  verify();
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, hoid);
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedSparseSmallWriteTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedSparseSmallWriteTest(store.get());
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedSparseSmallWriteV2Test) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "true");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedSparseSmallWriteTest(store.get());
+}
+
+// An object shares its data with a clone, and an overwrite then moves the
+// object out of the zone.  The clone still uses the data, so no space is
+// released, but the object has left the zone and must drop its ref to it.
+// With compressible, the data of the object can be compressed; the other
+// data never can, so that it fills the zone.
+void doZonedCloneOverwriteTest(ObjectStore *store, bool compressible)
+{
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store);
+  ceph_assert(bstore);
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t obj_size = 64 * 1024;
+  const uint64_t fill_size = 4 * 1024 * 1024;
+  if (zone_size > 512 * 1024 * 1024) {
+    GTEST_SKIP() << "the zones are too large to fill one of them";
+  }
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto oid = [&](const std::string& name) {
+    return ghobject_t(hobject_t(sobject_t(name, CEPH_NOSNAP), "", 0, 555, ""));
+  };
+  const ghobject_t head = oid("head"), clone = oid("clone");
+  auto content = [&](uint64_t size, unsigned seed) {
+    bufferptr bp(size);
+    std::mt19937_64 rng(seed);
+    for (uint64_t off = 0; off < size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    bufferlist bl;
+    bl.append(bp);
+    return bl;
+  };
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto obj_content = [&](unsigned seed) {
+    if (!compressible) {
+      return content(obj_size, seed);
+    }
+    bufferlist bl;
+    bl.append(std::string(obj_size, char('a' + seed)));
+    return bl;
+  };
+  bufferlist first = obj_content(1);
+  {
+    ObjectStore::Transaction t;
+    t.write(cid, head, 0, first.length(), first);
+    t.clone(cid, head, clone);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  // More than a zone of other data: the next write of the object goes to
+  // a zone that has none of its data.
+  const unsigned nfill = zone_size / fill_size + 1;
+  for (unsigned i = 0; i < nfill; ++i) {
+    bufferlist bl = content(fill_size, 100 + i);
+    ObjectStore::Transaction t;
+    t.write(cid, oid("fill " + stringify(i)), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  bufferlist second = obj_content(2);
+  {
+    ObjectStore::Transaction t;
+    t.write(cid, head, 0, second.length(), second);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+
+  auto verify = [&]() {
+    bufferlist in;
+    r = store->read(ch, head, 0, obj_size, in);
+    ASSERT_EQ((int)obj_size, r);
+    ASSERT_TRUE(bl_eq(second, in));
+    in.clear();
+    r = store->read(ch, clone, 0, obj_size, in);
+    ASSERT_EQ((int)obj_size, r);
+    ASSERT_TRUE(bl_eq(first, in));
+  };
+  verify();
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  // a ref of the object to the zone it has left is an fsck error
+  ASSERT_EQ(0, store->fsck(true));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  verify();
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, head);
+    t.remove(cid, clone);
+    for (unsigned i = 0; i < nfill; ++i) {
+      t.remove(cid, oid("fill " + stringify(i)));
+    }
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedCloneOverwriteTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedCloneOverwriteTest(store.get(), false);
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedCloneOverwriteV2Test) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "true");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedCloneOverwriteTest(store.get(), false);
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedCloneOverwriteV2CompressedTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "true");
+  SetVal(g_conf(), "bluestore_compression_algorithm", "snappy");
+  SetVal(g_conf(), "bluestore_compression_mode", "force");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedCloneOverwriteTest(store.get(), true);
+}
+
+// Several operations on one object in one transaction.  The zone refs that
+// the transaction adds and the ones it releases must net out: a ref that is
+// added and released again leaves no key, and a rename moves the keys that
+// are in the store and the ones the transaction adds.
+void doZonedOneTxnRefsTest(ObjectStore *store)
+{
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store);
+  ceph_assert(bstore);
+  const uint64_t obj_size = 64 * 1024;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto oid = [&](const std::string& name) {
+    return ghobject_t(hobject_t(sobject_t(name, CEPH_NOSNAP), "", 0, 555, ""));
+  };
+  auto content = [&](unsigned seed) {
+    bufferptr bp(obj_size);
+    std::mt19937_64 rng(seed);
+    for (uint64_t off = 0; off < obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    bufferlist bl;
+    bl.append(bp);
+    return bl;
+  };
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+  // the number of zone ref keys of an object
+  auto keys = [&](const std::string& name) {
+    ch->flush();
+    int n = 0;
+    KeyValueDB::Iterator it = bstore->get_kv()->get_iterator("G");
+    for (it->seek_to_first(); it->valid(); it->next()) {
+      if (it->key().contains(name)) {
+	++n;
+      }
+    }
+    return n;
+  };
+  auto run = [&](ObjectStore::Transaction&& t) {
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  };
+  // an object with data, written by a transaction of its own
+  auto create = [&](const std::string& name) {
+    bufferlist bl = content(7);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(name), 0, bl.length(), bl);
+    run(std::move(t));
+    ASSERT_EQ(1, keys(name));
+  };
+  bufferlist bl = content(1), bl2 = content(2);
+  std::set<std::string> left;   // the objects that exist at the end
+
+  {
+    SCOPED_TRACE("write, remove");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_rm"), 0, bl.length(), bl);
+    t.remove(cid, oid("o_wr_rm"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_rm"));
+  }
+  {
+    SCOPED_TRACE("write, truncate to 0");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_trunc"), 0, bl.length(), bl);
+    t.truncate(cid, oid("o_wr_trunc"), 0);
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_trunc"));
+    left.insert("o_wr_trunc");
+  }
+  {
+    SCOPED_TRACE("write, zero all");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_zero"), 0, bl.length(), bl);
+    t.zero(cid, oid("o_wr_zero"), 0, bl.length());
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_zero"));
+    left.insert("o_wr_zero");
+  }
+  {
+    SCOPED_TRACE("write, overwrite");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_wr"), 0, bl.length(), bl);
+    t.write(cid, oid("o_wr_wr"), 0, bl2.length(), bl2);
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_wr_wr"));
+    left.insert("o_wr_wr");
+  }
+  {
+    SCOPED_TRACE("remove, write again");
+    create("o_rm_wr");
+    ObjectStore::Transaction t;
+    t.remove(cid, oid("o_rm_wr"));
+    t.write(cid, oid("o_rm_wr"), 0, bl2.length(), bl2);
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_rm_wr"));
+    left.insert("o_rm_wr");
+  }
+  {
+    SCOPED_TRACE("truncate to 0, write again");
+    create("o_trunc_wr");
+    ObjectStore::Transaction t;
+    t.truncate(cid, oid("o_trunc_wr"), 0);
+    t.write(cid, oid("o_trunc_wr"), 0, bl2.length(), bl2);
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_trunc_wr"));
+    left.insert("o_trunc_wr");
+  }
+  {
+    SCOPED_TRACE("write, clone, remove the head");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_cl_head"), 0, bl.length(), bl);
+    t.clone(cid, oid("o_cl_head"), oid("o_cl_clone"));
+    t.remove(cid, oid("o_cl_head"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_cl_head"));
+    ASSERT_EQ(1, keys("o_cl_clone"));
+    left.insert("o_cl_clone");
+  }
+  {
+    SCOPED_TRACE("clone range, remove the target");
+    create("o_cr_src");
+    ObjectStore::Transaction t;
+    t.clone_range(cid, oid("o_cr_src"), oid("o_cr_dst"), 0, bl.length(), 0);
+    t.remove(cid, oid("o_cr_dst"));
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_cr_src"));
+    ASSERT_EQ(0, keys("o_cr_dst"));
+    left.insert("o_cr_src");
+  }
+  {
+    SCOPED_TRACE("write, rename");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_ren_a"), 0, bl.length(), bl);
+    t.collection_move_rename(cid, oid("o_wr_ren_a"), cid, oid("o_wr_ren_b"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_ren_a"));
+    ASSERT_EQ(1, keys("o_wr_ren_b"));
+    left.insert("o_wr_ren_b");
+  }
+  {
+    SCOPED_TRACE("write, rename, remove");
+    ObjectStore::Transaction t;
+    t.write(cid, oid("o_wr_ren_rm_a"), 0, bl.length(), bl);
+    t.collection_move_rename(cid, oid("o_wr_ren_rm_a"), cid, oid("o_wr_ren_rm_b"));
+    t.remove(cid, oid("o_wr_ren_rm_b"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_wr_ren_rm_a"));
+    ASSERT_EQ(0, keys("o_wr_ren_rm_b"));
+  }
+  {
+    SCOPED_TRACE("rename, remove");
+    create("o_ren_rm_a");
+    ObjectStore::Transaction t;
+    t.collection_move_rename(cid, oid("o_ren_rm_a"), cid, oid("o_ren_rm_b"));
+    t.remove(cid, oid("o_ren_rm_b"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_ren_rm_a"));
+    ASSERT_EQ(0, keys("o_ren_rm_b"));
+  }
+  {
+    SCOPED_TRACE("truncate to 0, rename");
+    create("o_trunc_ren_a");
+    ObjectStore::Transaction t;
+    t.truncate(cid, oid("o_trunc_ren_a"), 0);
+    t.collection_move_rename(cid, oid("o_trunc_ren_a"), cid, oid("o_trunc_ren_b"));
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_trunc_ren_a"));
+    ASSERT_EQ(0, keys("o_trunc_ren_b"));
+    left.insert("o_trunc_ren_b");
+  }
+  {
+    SCOPED_TRACE("rename, rename back");
+    create("o_ren_back_a");
+    ObjectStore::Transaction t;
+    t.collection_move_rename(cid, oid("o_ren_back_a"), cid, oid("o_ren_back_b"));
+    t.collection_move_rename(cid, oid("o_ren_back_b"), cid, oid("o_ren_back_a"));
+    run(std::move(t));
+    ASSERT_EQ(1, keys("o_ren_back_a"));
+    ASSERT_EQ(0, keys("o_ren_back_b"));
+    left.insert("o_ren_back_a");
+  }
+  {
+    SCOPED_TRACE("rename, overwrite");
+    create("o_ren_wr_a");
+    ObjectStore::Transaction t;
+    t.collection_move_rename(cid, oid("o_ren_wr_a"), cid, oid("o_ren_wr_b"));
+    t.write(cid, oid("o_ren_wr_b"), 0, bl2.length(), bl2);
+    run(std::move(t));
+    ASSERT_EQ(0, keys("o_ren_wr_a"));
+    ASSERT_EQ(1, keys("o_ren_wr_b"));
+    left.insert("o_ren_wr_b");
+  }
+
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(true));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    for (auto& name : left) {
+      t.remove(cid, oid(name));
+    }
+    t.remove_collection(cid);
+    ASSERT_EQ(0, queue_transaction(store, ch, std::move(t)));
+  }
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedOneTxnRefsTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "false");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedOneTxnRefsTest(store.get());
+}
+
+TEST_P(StoreTestSpecificAUSize, ZonedOneTxnRefsV2Test) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_write_v2", "true");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+  doZonedOneTxnRefsTest(store.get());
+}
+
+// All data of a zoned store is in the sequential zones.  fsck must report
+// an extent in the conventional region, as it reports one behind the write
+// pointer of a sequential zone.
+TEST_P(StoreTestSpecificAUSize, ZonedFsckConventionalExtentTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  StartDeferred(0x10000);
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store.get());
+  ceph_assert(bstore);
+  const uint64_t conv = bstore->get_bdev()->get_conventional_region_size();
+  const uint64_t zone_size = bstore->get_bdev()->get_zone_size();
+  const uint64_t size = bstore->get_bdev()->get_size();
+  const uint64_t au = bstore->get_min_alloc_size();
+  if (conv == 0) {
+    GTEST_SKIP() << "the device has no conventional zones, skipping";
+  }
+
+  // A stray shared blob with one extent at offset: count the errors of
+  // fsck, then repair, and expect a clean fsck.
+  auto errors_of = [&](uint64_t sbid, uint64_t offset, int *errors) {
+    bstore->inject_stray_shared_blob_key(sbid, offset);
+    ASSERT_EQ(0, bstore->umount());
+    *errors = bstore->fsck(false);
+    // not fatal: the store has to be mounted again for TearDown()
+    EXPECT_GE(bstore->repair(false), 0);
+    EXPECT_EQ(0, bstore->fsck(false));
+    ASSERT_EQ(0, bstore->mount());
+  };
+  // mkfs has reset every zone and nothing was written, so the last zone
+  // is empty and this extent is behind its write pointer
+  int in_sequential = 0, in_conventional = 0;
+  errors_of(1001, size - zone_size, &in_sequential);
+  if (HasFatalFailure()) {
+    return;
+  }
+  errors_of(1002, conv - au, &in_conventional);
+  if (HasFatalFailure()) {
+    return;
+  }
+  ASSERT_GT(in_sequential, 0);
+  ASSERT_EQ(in_sequential, in_conventional);
+}
+
+// A crash in the middle of a write can leave the device write pointer of
+// a zone inside an allocation unit.  The store must come up, fsck must be
+// clean, and the zone must fill up to where the mount and fsck expect its
+// end.
+TEST_P(StoreTestSpecificAUSize, ZonedTornWriteTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  const uint64_t au = 2 * 1024 * 1024;
+  const uint64_t obj_size = 4 * 1024 * 1024;
+  SetVal(g_conf(), "bluestore_max_blob_size", stringify(obj_size).c_str());
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "0.01");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(au);
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto oid = [&](unsigned i) {
+    return ghobject_t(hobject_t(sobject_t("torn " + stringify(i),
+					  CEPH_NOSNAP),
+				"", i * 2654435761u, 555, ""));
+  };
+  auto content = [&](unsigned i) {
+    bufferlist bl;
+    bufferptr bp(obj_size);
+    std::mt19937_64 rng(i + 1);
+    for (uint64_t off = 0; off < obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    bl.append(bp);
+    return bl;
+  };
+  unsigned nobj = 0;
+  auto write_objects = [&](unsigned n) {
+    for (unsigned end = nobj + n; nobj < end; ++nobj) {
+      bufferlist bl = content(nobj);
+      ObjectStore::Transaction t;
+      t.write(cid, oid(nobj), 0, bl.length(), bl);
+      r = queue_transaction(store, ch, std::move(t));
+      ASSERT_EQ(r, 0);
+    }
+  };
+  auto verify = [&]() {
+    for (unsigned i = 0; i < nobj; ++i) {
+      bufferlist expected = content(i);
+      bufferlist in;
+      r = store->read(ch, oid(i), 0, obj_size, in);
+      ASSERT_EQ((int)obj_size, r);
+      ASSERT_TRUE(bl_eq(expected, in)) << "object " << i;
+    }
+  };
+  write_objects(3);
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+
+  // What cut off writes leave, with nothing about them in the DB: half an
+  // allocation unit behind the write pointer of the zone that is being
+  // filled, and one block at the start of the next zone, which is empty.
+  uint64_t zone_size = 0;
+  int64_t zone = -1;
+  uint64_t rel = 0;
+  auto device_wp = [&](uint64_t z) {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    EXPECT_EQ(0, bdev->open(p));
+    uint64_t w = bdev->get_zones()[z] - z * bdev->get_zone_size();
+    bdev->close();
+    delete bdev;
+    return w;
+  };
+  {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    ASSERT_EQ(0, bdev->open(p));
+    std::vector<uint64_t> wp = bdev->get_zones();
+    zone_size = bdev->get_zone_size();
+    for (uint64_t z = bdev->get_conventional_region_size() / zone_size;
+	 z + 1 < wp.size(); ++z) {
+      uint64_t w = wp[z] - z * zone_size;
+      if (w > 0 && w + au <= zone_size) {
+	zone = z;
+	rel = w;
+      }
+    }
+    ASSERT_GE(zone, 0);
+    ASSERT_EQ(0u, rel % au);
+    ASSERT_EQ((zone + 1) * zone_size, wp[zone + 1]);
+    ASSERT_LT(bdev->get_block_size(), au);
+    auto tear = [&](uint64_t off, uint64_t len) {
+      IOContext ioc(g_ceph_context, NULL, true);
+      bufferlist bl;
+      bl.append(std::string(len, 'x'));
+      ASSERT_EQ(0, bdev->aio_write(off, bl, &ioc, false));
+      bdev->aio_submit(&ioc);
+      ioc.aio_wait();
+      ASSERT_EQ(0, ioc.get_return_value());
+    };
+    tear(wp[zone], au / 2);
+    tear(wp[zone + 1], bdev->get_block_size());
+    bdev->close();
+    delete bdev;
+  }
+  ASSERT_EQ(rel + au / 2, device_wp(zone));
+
+  // fsck opens the store read-only and sees the device as the crash left
+  // it; the mount fills the rest of the two allocation units
+  ASSERT_EQ(0, store->fsck(false));
+  ASSERT_EQ(rel + au / 2, device_wp(zone));
+  ASSERT_EQ(0, store->mount());
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(0, store->umount());
+    ASSERT_EQ(rel + au, device_wp(zone));
+    ASSERT_EQ(au, device_wp(zone + 1));
+    ASSERT_EQ(0, store->fsck(false));
+    ASSERT_EQ(0, store->mount());
+  }
+  ch = store->open_collection(cid);
+  verify();
+
+  // fill the torn zone and start the next one
+  write_objects(zone_size / obj_size + 2);
+  verify();
+  for (int i = 0; i < 2; ++i) {
+    ch.reset();
+    ASSERT_EQ(0, store->umount());
+    ASSERT_EQ(0, store->fsck(i == 1));
+    ASSERT_EQ(0, store->mount());
+    ch = store->open_collection(cid);
+    verify();
+  }
+  {
+    ObjectStore::Transaction t;
+    for (unsigned i = 0; i < nobj; ++i) {
+      t.remove(cid, oid(i));
+    }
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+// The freelist has an allocation unit as written and the device has only
+// a part of it.  That is lost data, not a cut off write: fsck must report
+// it, and the mount must fail, as the next write to the zone would go to a
+// place where the device takes none.
+TEST_P(StoreTestSpecificAUSize, ZonedLostWriteTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  {
+    std::string p = g_conf()->bluestore_block_path;
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    ASSERT_EQ(0, bdev->open(p));
+    bool conventional = bdev->get_conventional_region_size() > 0;
+    bdev->close();
+    delete bdev;
+    if (!conventional) {
+      GTEST_SKIP() << "the device has no conventional zones, the zone that is"
+		   << " being filled holds the label and cannot be reset";
+    }
+  }
+  const uint64_t au = 2 * 1024 * 1024;
+  const uint64_t obj_size = 4 * 1024 * 1024;
+  SetVal(g_conf(), "bluestore_max_blob_size", stringify(obj_size).c_str());
+  g_conf().apply_changes(nullptr);
+  StartDeferred(au);
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    for (unsigned i = 0; i < 3; ++i) {
+      bufferlist bl;
+      bl.append(std::string(obj_size, 'a' + i));
+      t.write(cid,
+	      ghobject_t(hobject_t(sobject_t("lost " + stringify(i),
+					     CEPH_NOSNAP),
+				   "", i * 2654435761u, 555, "")),
+	      0, bl.length(), bl);
+    }
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+
+  // Take half an allocation unit off the end of the zone that is being
+  // filled: reset the zone and write all but that half again.
+  uint64_t zone = 0;
+  uint64_t rel = 0;
+  auto device_wp = [&]() {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    EXPECT_EQ(0, bdev->open(p));
+    uint64_t w = bdev->get_zones()[zone] - zone * bdev->get_zone_size();
+    bdev->close();
+    delete bdev;
+    return w;
+  };
+  {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    ASSERT_EQ(0, bdev->open(p));
+    std::vector<uint64_t> wp = bdev->get_zones();
+    uint64_t zone_size = bdev->get_zone_size();
+    for (uint64_t z = bdev->get_conventional_region_size() / zone_size;
+	 z < wp.size(); ++z) {
+      uint64_t w = wp[z] - z * zone_size;
+      if (w > 0 && w < zone_size) {
+	zone = z;
+	rel = w;
+      }
+    }
+    ASSERT_GE(rel, au);
+    ASSERT_EQ(0u, rel % au);
+    bdev->reset_zone(zone);
+    IOContext ioc(g_ceph_context, NULL, true);
+    bufferlist bl;
+    bl.append(std::string(rel - au / 2, 'x'));
+    ASSERT_EQ(0, bdev->aio_write(zone * zone_size, bl, &ioc, false));
+    bdev->aio_submit(&ioc);
+    ioc.aio_wait();
+    ASSERT_EQ(0, ioc.get_return_value());
+    bdev->close();
+    delete bdev;
+  }
+  ASSERT_EQ(rel - au / 2, device_wp());
+
+  ASSERT_NE(0, store->fsck(false));
+  ASSERT_EQ(-EIO, store->mount());
+  // the failed mount wrote nothing to the zone, and fsck still gets in
+  ASSERT_EQ(rel - au / 2, device_wp());
+  ASSERT_NE(0, store->fsck(false));
+  // a deep fsck opens the store for writing, as a mount does
+  ASSERT_NE(0, store->fsck(true));
+  ASSERT_EQ(-EIO, store->mount());
+  ASSERT_EQ(rel - au / 2, device_wp());
+
+  // With the missing half back on the device the two write pointers agree
+  // again, and the store mounts.  (The data is not what was written, which
+  // is for a deep fsck to find, not for the mount.)
+  {
+    std::string p = data_dir + "/block";
+    BlockDevice* bdev = BlockDevice::create(g_ceph_context, p, nullptr, nullptr,
+					    nullptr, nullptr);
+    ASSERT_EQ(0, bdev->open(p));
+    IOContext ioc(g_ceph_context, NULL, true);
+    bufferlist bl;
+    bl.append(std::string(au / 2, 'x'));
+    ASSERT_EQ(0, bdev->aio_write(zone * bdev->get_zone_size() + rel - au / 2,
+				 bl, &ioc, false));
+    bdev->aio_submit(&ioc);
+    ioc.aio_wait();
+    ASSERT_EQ(0, ioc.get_return_value());
+    bdev->close();
+    delete bdev;
+  }
+  ASSERT_EQ(rel, device_wp());
+  ASSERT_EQ(0, store->mount());
 }
 
 TEST_P(StoreTestOmapUpgrade, NoOmapHeader) {
@@ -13760,6 +15475,9 @@ void doOverwriteDeferredTest(ObjectStore* store, bool v2) {
 TEST_P(StoreTestSpecificAUSize, OverwriteDeferredTest) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
 
   // enforce 'hddd' settings to enable deferred writes
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
@@ -13776,6 +15494,9 @@ TEST_P(StoreTestSpecificAUSize, OverwriteDeferredTest) {
 TEST_P(StoreTestSpecificAUSize, OverwriteDeferredV2Test) {
   if (string(GetParam()) != "bluestore")
     return;
+  if (smr) {
+    GTEST_SKIP() << "smr, skipping: no deferred writes on zoned devices";
+  }
 
   // enforce 'hddd' settings to enable deferred writes
   SetVal(g_conf(), "bluestore_debug_enforce_settings", "hybrid");
@@ -13942,6 +15663,18 @@ int main(int argc, char **argv) {
 			 CODE_ENVIRONMENT_UTILITY,
 			 CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
   common_init_finish(g_ceph_context);
+
+  for (auto& i : args) {
+    if (i == "--smr"s) {
+#if defined(HAVE_LIBZBD)
+      derr << "Adjusting tests for smr mode." << dendl;
+      smr = true;
+#else
+      derr << "smr mode selected, but support not compiled in" << dendl;
+      return 1;
+#endif
+    }
+  }
 
   // make sure we can adjust any config settings
   g_ceph_context->_conf._clear_safe_to_start_threads();

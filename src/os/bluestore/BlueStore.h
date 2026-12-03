@@ -58,6 +58,7 @@
 
 #include "bluestore_types.h"
 #include "BlueStore_fwd.h"
+#include "BlueStoreZoned.h"
 #include "BlueFS.h"
 #include "common/EventTrace.h"
 #include "common/admin_socket.h"
@@ -372,6 +373,7 @@ public:
 
   class Writer;
   friend class Writer;
+  friend class BlueStoreZoned;
 
   class SocketHook;
   friend class SocketHook;
@@ -1000,8 +1002,6 @@ private:
   std::atomic<uint64_t> blobid_max = {0};
 
   ceph::mutex deferred_lock = ceph::make_mutex("BlueStore::deferred_lock");
-  ceph::mutex atomic_alloc_and_submit_lock =
-      ceph::make_mutex("BlueStore::atomic_alloc_and_submit_lock");
   std::atomic<uint64_t> deferred_seq = {0};
   std::unique_ptr<deferred_osr_queue_t> deferred_queue; ///< osr's with deferred io pending
   std::atomic_int deferred_queue_size = {0};         ///< num txc's queued across all osrs
@@ -1029,6 +1029,10 @@ private:
   std::deque<TransContext*> kv_committing_to_finalize;   ///< pending finalization
   std::deque<DeferredBatch*> deferred_stable_to_finalize; ///< pending finalization
   bool kv_finalize_in_progress = false;
+
+  /// zoned devices (HM-SMR, ZNS): state and code, see BlueStoreZoned.h;
+  /// only used when bdev->is_smr()
+  BlueStoreZoned zoned;
 
   PerfCounters *logger = nullptr;
 
@@ -1423,8 +1427,8 @@ private:
   void _close_fm();
   int _write_out_fm_meta(uint64_t target_size);
   int _create_alloc();
-  int _init_alloc();
-  void _post_init_alloc();
+  int _init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments);
+  void _post_init_alloc(const std::map<uint64_t, uint64_t>& zone_adjustments);
   void _close_alloc();
   int _open_collections();
   void _fsck_collections(int64_t* errors);
@@ -2063,7 +2067,8 @@ public:
   void inject_broken_shared_blob_key(const std::string& key,
 			 const ceph::buffer::list& bl);
   void inject_no_shared_blob_key();
-  void inject_stray_shared_blob_key(uint64_t sbid);
+  void inject_stray_shared_blob_key(uint64_t sbid,
+				    uint64_t offset = 0xdead0000);
 
   void inject_leaked(uint64_t len);
   void inject_false_free(coll_t cid, ghobject_t oid);
@@ -2313,7 +2318,6 @@ private:
     OnodeRef& o,
     WriteContext *wctx,
     std::set<SharedBlob*> *maybe_unshared_blobs=0);
-
   int _write(TransContext *txc,
 	     CollectionRef& c,
 	     OnodeRef& o,
@@ -2362,7 +2366,9 @@ private:
     WriteContext& wctx,
     uint32_t offset, uint32_t length,
     ceph::buffer::list& bl,
-    uint32_t scan_left, uint32_t scan_right);
+    uint32_t scan_left, uint32_t scan_right,
+    PExtentVector* zoned_allocated = nullptr,
+    PExtentVector* zoned_released = nullptr);
   int _touch(TransContext *txc,
 	     CollectionRef& c,
 	     OnodeRef& o);
@@ -2500,7 +2506,7 @@ public:
 
     mempool_dynamic_bitset* used_blocks;
     uint64_t_btree_t* used_omap_head;
-    std::vector<std::unordered_map<ghobject_t, uint64_t>> *zone_refs;
+    BlueStoreZoned::fsck_zone_refs_t *zone_refs;
 
     ceph::mutex* sb_info_lock;
     sb_info_space_efficient_map_t& sb_info;
@@ -2521,7 +2527,7 @@ public:
                    uint64_t& _num_spanning_blobs,
                    mempool_dynamic_bitset* _ub,
                    uint64_t_btree_t* _used_omap_head,
-		   std::vector<std::unordered_map<ghobject_t, uint64_t>> *_zone_refs,
+		   BlueStoreZoned::fsck_zone_refs_t *_zone_refs,
 
                    ceph::mutex* _sb_info_lock,
                    sb_info_space_efficient_map_t& _sb_info,
@@ -2628,6 +2634,10 @@ private:
     OnodeRef& o,
     const BlueStore::FSCK_ObjectCtx& ctx);
 
+  void _fsck_recheck_zone_refs(
+    BlueStoreZoned::fsck_zone_refs_t& zone_refs,
+    BlueStoreRepairer* repairer,
+    int64_t& errors);
   void _fsck_check_objects(FSCKDepth depth,
     FSCK_ObjectCtx& ctx);
 
@@ -2794,6 +2804,17 @@ public:
 		      FreelistManager* fm,
 		      uint64_t offset, uint64_t len);
   bool fix_spanning_blobs(
+    KeyValueDB* db,
+    std::function<void(KeyValueDB::Transaction)> f);
+  /// Queue a change of an onode, and of keys that go with it, for the
+  /// transaction that repairs onodes.  It counts as |repairs| repairs.
+  void fix_onode(
+    KeyValueDB* db,
+    std::function<void(KeyValueDB::Transaction)> f,
+    size_t repairs = 1);
+  /// Queue a change of the freelist for the transaction that repairs it.
+  /// It counts as one repair.
+  void fix_freelist(
     KeyValueDB* db,
     std::function<void(KeyValueDB::Transaction)> f);
 

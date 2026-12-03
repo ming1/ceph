@@ -34,6 +34,8 @@ ARCH=$(uname -m)
 function munge_ceph_spec_in {
     local with_crimson=$1
     shift
+    local with_zbd=$1
+    shift
     local for_make_check=$1
     shift
     local with_fdb=$1
@@ -43,6 +45,9 @@ function munge_ceph_spec_in {
     # http://rpm.org/user_doc/conditional_builds.html
     if ! $with_crimson; then
         sed -i -e 's/%bcond_without crimson/%bcond_with crimson/g' $OUTFILE
+    fi
+    if $with_zbd; then
+        sed -i -e 's/%bcond_with zbd/%bcond_without zbd/g' $OUTFILE
     fi
     if $for_make_check; then
         sed -i -e 's/%bcond_with make_check/%bcond_without make_check/g' $OUTFILE
@@ -489,6 +494,7 @@ if [ x$(uname)x = xFreeBSDx ]; then
     exit
 else
     [ $WITH_CRIMSON ] && with_crimson=true || with_crimson=false
+    [ $WITH_ZBD ] && with_zbd=true || with_zbd=false
     case "${WITH_RADOSGW_FDB:-OFF}" in
         1|ON|on|true|yes) with_fdb=true ;;
         0|OFF|off|false|no) with_fdb=false ;;
@@ -551,6 +557,10 @@ else
                 $SUDO apt-get install -y gcc
                 ;;
         esac
+        if $with_zbd; then
+            # libzbd is in the distribution's own archive
+            $SUDO apt-get install -y libzbd-dev
+        fi
         if ! test -r debian/control ; then
             echo debian/control is not a readable file
             exit 1
@@ -621,7 +631,7 @@ else
         if [ "$INSTALL_EXTRA_PACKAGES" ]; then
             $SUDO dnf install -y $INSTALL_EXTRA_PACKAGES
         fi
-        munge_ceph_spec_in "$with_crimson" "$for_make_check" "$with_fdb" "$DIR/ceph.spec"
+        munge_ceph_spec_in "$with_crimson" "$with_zbd" "$for_make_check" "$with_fdb" "$DIR/ceph.spec"
         # for python3_pkgversion macro defined by python-srpm-macros, which is required by python3-devel
         $SUDO dnf install -y python3-devel
         if $with_fdb; then
@@ -642,7 +652,7 @@ else
         if [ "$INSTALL_EXTRA_PACKAGES" ]; then
             $SUDO $zypp_install $INSTALL_EXTRA_PACKAGES
         fi
-        munge_ceph_spec_in "$with_crimson" "$for_make_check" "$with_fdb" "$DIR/ceph.spec"
+        munge_ceph_spec_in "$with_crimson" "$with_zbd" "$for_make_check" "$with_fdb" "$DIR/ceph.spec"
         $SUDO $zypp_install $(rpmspec -q --buildrequires $DIR/ceph.spec) || exit 1
         ;;
     *)

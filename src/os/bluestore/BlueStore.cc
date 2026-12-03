@@ -73,6 +73,10 @@
 #include "common/cputrace.h"
 #endif
 
+#include "ZonedAllocator.h"
+#include "ZonedFreelistManager.h"
+#include "BlueStoreZoned.h"
+
 #if defined(WITH_LTTNG)
 #define TRACEPOINT_DEFINE
 #define TRACEPOINT_PROBE_DYNAMIC_LINKAGE
@@ -148,6 +152,10 @@ const std::string PREFIX_DEFERRED = "L";    // id -> deferred_transaction_t
 const std::string PREFIX_ALLOC = "B";       // u64 offset -> u64 length (freelist)
 const std::string PREFIX_ALLOC_BITMAP = "b";// (see BitmapFreelistManager)
 const std::string PREFIX_SHARED_BLOB = "X"; // u64 SB id -> shared_blob_t
+
+const std::string PREFIX_ZONED_FM_META = "Z";  // (see ZonedFreelistManager)
+const std::string PREFIX_ZONED_FM_INFO = "z";  // (see ZonedFreelistManager)
+const std::string PREFIX_ZONED_CL_INFO = "G";  // (per-zone cleaner metadata)
 
 const std::string BLUESTORE_GLOBAL_STATFS_KEY = "bluestore_statfs";
 
@@ -578,6 +586,38 @@ static int get_key_pool_stat(const string& key, uint64_t* pool_id)
   _key_decode_u64(p, pool_id);
   return 0;
 }
+
+#ifdef HAVE_LIBZBD
+void get_zone_offset_object_key(
+  uint32_t zone,
+  uint64_t offset,
+  ghobject_t oid,
+  std::string *key)
+{
+  key->clear();
+  _key_encode_u32(zone, key);
+  _key_encode_u64(offset, key);
+  _get_object_key(oid, key);
+}
+
+int get_key_zone_offset_object(
+  const std::string& key,
+  uint32_t *zone,
+  uint64_t *offset,
+  ghobject_t *oid)
+{
+  const char *p = key.c_str();
+  if (key.length() < sizeof(uint64_t) + sizeof(uint32_t) + ENCODED_KEY_PREFIX_LEN + 1)
+    return -1;
+  p = _key_decode_u32(p, zone);
+  p = _key_decode_u64(p, offset);
+  int r = _get_key_object(p, oid);
+  if (r < 0) {
+    return r;
+  }
+  return 0;
+}
+#endif
 
 template <int LogLevelV>
 void _dump_transaction(CephContext *cct, ObjectStore::Transaction *t)
@@ -1955,6 +1995,7 @@ BlueStore::BlueStore(CephContext *cct,
     finisher(cct, "commit_finisher", "cfin"),
     kv_sync_thread(this),
     kv_finalize_thread(this),
+    zoned(this),
     min_alloc_size(_min_alloc_size),
     min_alloc_size_order(std::countr_zero(_min_alloc_size)),
     mempool_thread(this)
@@ -3306,7 +3347,12 @@ int BlueStore::_set_main_bdev_label()
   label.size = size;
   label.btime = ceph_clock_now();
   label.description = "main";
-  if (cct->_conf.get_val<bool>("bluestore_bdev_label_multi")) {
+  // Multiple bdev label copies live at fixed offsets across the device
+  // (1G, 10G, ...).  On zoned/SMR devices those offsets fall in
+  // sequential-write-required zones, so keep a single label in the
+  // conventional region instead.
+  if (cct->_conf.get_val<bool>("bluestore_bdev_label_multi") &&
+      !bdev->is_smr()) {
     label.meta["multi"] = "yes";
     label.meta["epoch"] = "1";
     bdev_label_multi = true;
@@ -3423,6 +3469,10 @@ void BlueStore::_set_alloc_sizes(void)
 {
   max_alloc_size = cct->_conf->bluestore_max_alloc_size;
 
+  ceph_assert(bdev);
+  if (bdev->is_smr()) {
+    prefer_deferred_size = 0;
+  } else
   if (cct->_conf->bluestore_prefer_deferred_size) {
     prefer_deferred_size = cct->_conf->bluestore_prefer_deferred_size;
   } else {
@@ -3573,7 +3623,8 @@ int BlueStore::_open_fm(KeyValueDB::Transaction t,
   bool can_have_null_fm = !is_db_rotational() &&
                           !read_only &&
                           db_avail &&
-                          cct->_conf->bluestore_allocation_from_file;
+                          cct->_conf->bluestore_allocation_from_file &&
+                          !bdev->is_smr();
 
   // When allocation-info is stored in a single file we set freelist_type to "null"
   if (can_have_null_fm) {
@@ -3595,7 +3646,20 @@ int BlueStore::_open_fm(KeyValueDB::Transaction t,
     ceph_assert(cct->_conf->bdev_block_size <= min_alloc_size);
 
     uint64_t alloc_size = min_alloc_size;
-    fm->create(bdev->get_size(), alloc_size, t);
+    if (bdev->is_smr() && freelist_type != "zoned") {
+      derr << "SMR device but freelist_type = " << freelist_type << " (not zoned)"
+           << dendl;
+      return -EINVAL;
+    }
+    if (!bdev->is_smr() && freelist_type == "zoned") {
+      derr << "non-SMR device (or SMR support not built-in) but freelist_type = zoned"
+	   << dendl;
+      return -EINVAL;
+    }
+
+    fm->create(bdev->get_size(), alloc_size,
+	       zoned.zone_size, zoned.first_sequential_zone,
+	       t);
 
     auto reserved = _get_ondisk_reserved();
     if (fm_restore) {
@@ -3682,10 +3746,16 @@ int BlueStore::_create_alloc()
 
   std::string allocator_type = cct->_conf->bluestore_allocator;
 
+  if (freelist_type == "zoned") {
+    allocator_type = "zoned";
+  }
+
   alloc = Allocator::create(
     cct, allocator_type,
     bdev->get_size(),
     alloc_size,
+    zoned.zone_size,
+    zoned.first_sequential_zone,
     "block");
   if (!alloc) {
     lderr(cct) << __func__ << " failed to create " << allocator_type << " allocator"
@@ -3693,19 +3763,30 @@ int BlueStore::_create_alloc()
     return -EINVAL;
   }
 
-  // BlueFS will share the same allocator
-  shared_alloc.set(alloc, alloc_size);
+  if (freelist_type == "zoned") {
+    int r = zoned.create_shared_alloc(alloc_size);
+    if (r < 0) {
+      return r;
+    }
+  } else {
+    // BlueFS will share the same allocator
+    shared_alloc.set(alloc, alloc_size);
+  }
 
   return 0;
 }
 
-int BlueStore::_init_alloc()
+int BlueStore::_init_alloc(std::map<uint64_t, uint64_t> *zone_adjustments)
 {
   int r = _create_alloc();
   if (r < 0) {
     return r;
   }
   ceph_assert(alloc != NULL);
+
+  if (bdev->is_smr()) {
+    return zoned.init_alloc(zone_adjustments);
+  }
 
   uint64_t num = 0, bytes = 0;
   utime_t start_time = ceph_clock_now();
@@ -3774,9 +3855,12 @@ int BlueStore::_init_alloc()
   return 0;
 }
 
-void BlueStore::_post_init_alloc()
+void BlueStore::_post_init_alloc(const std::map<uint64_t, uint64_t>& zone_adjustments)
 {
   int r = 0;
+  if (bdev->is_smr()) {
+    zoned.post_init_alloc(zone_adjustments);
+  } else
   if (fm->is_null_manager()) {
     // Now that we load the allocation map we need to invalidate the file as new allocation won't be reflected
     // Changes to the allocation map (alloc/release) are not updated inline and will only be stored on umount()
@@ -4237,6 +4321,10 @@ int BlueStore::_open_db_and_around(
     }
   }
 
+  // SMR devices may require a freelist adjustment, but that can only happen after
+  // the db is read-write. we'll stash pending changes here.
+  std::map<uint64_t, uint64_t> zone_adjustments;
+
   int r = _open_path();
   if (r < 0)
     return r;
@@ -4274,7 +4362,7 @@ int BlueStore::_open_db_and_around(
   if (r < 0)
     goto out_db;
 
-  r = _init_alloc();
+  r = _init_alloc(&zone_adjustments);
   if (r < 0)
     goto out_fm;
 
@@ -4300,7 +4388,7 @@ int BlueStore::_open_db_and_around(
   }
 
   if (!read_only) {
-    _post_init_alloc();
+    _post_init_alloc(zone_adjustments);
   }
 
   if (replay_deferred && !keys_to_remove.empty()) {
@@ -4326,7 +4414,9 @@ int BlueStore::_open_db_and_around(
   }
 
   // when function is called in repair mode (to_repair=true) we skip db->open()/create()
-  if (!is_db_rotational() && !read_only && !to_repair && cct->_conf->bluestore_allocation_from_file) {
+  if (!is_db_rotational() && !read_only && !to_repair && cct->_conf->bluestore_allocation_from_file
+      && !bdev->is_smr()
+    ) {
     dout(5) << __func__ << "::NCB::Commit to Null-Manager" << dendl;
     commit_to_null_manager();
     need_to_destage_allocation_file = true;
@@ -4540,6 +4630,13 @@ int BlueStore::_prepare_db_environment(bool create, bool read_only,
     return -EIO;
   }
 
+  // A zoned/SMR device always uses the zoned freelist; make sure that is
+  // reflected before registering merge operators so the zone-state merge
+  // operator (prefix "z") is installed at db-open time (the persisted
+  // freelist_type is only loaded later in _open_super_meta()).
+  if (bdev->is_smr()) {
+    freelist_type = "zoned";
+  }
   FreelistManager::setup_merge_operators(db, freelist_type);
   db->set_merge_operator(PREFIX_STAT, merge_op);
   db->set_cache_size(cache_kv_ratio * cache_size);
@@ -5048,7 +5145,13 @@ int BlueStore::mkfs()
     }
   }
 
-  freelist_type = "bitmap";
+  // choose freelist manager
+  if (bdev->is_smr()) {
+    freelist_type = "zoned";
+    zoned.mkfs_prepare();
+  } else {
+    freelist_type = "bitmap";
+  }
   dout(10) << " freelist_type " << freelist_type << dendl;
 
   // choose min_alloc_size
@@ -5090,7 +5193,8 @@ int BlueStore::mkfs()
   alloc->init_rm_free(BDEV_FIRST_LABEL_POSITION, reserved);
 
   // take possible bdev locations, so it will not be used
-  if (cct->_conf.get_val<bool>("bluestore_bdev_label_multi")) {
+  if (cct->_conf.get_val<bool>("bluestore_bdev_label_multi") &&
+      !bdev->is_smr()) {
     // take space for other bdev label copies
     for (size_t i = 1; i < bdev_label_positions.size(); i++) {
       uint64_t location = bdev_label_positions[i];
@@ -5099,6 +5203,9 @@ int BlueStore::mkfs()
       ceph_assert(p2align(location, min_alloc_size) == location);
       alloc->init_rm_free(location, size);
     }
+  }
+  if (bdev->is_smr()) {
+    zoned.mkfs_init_main_device(reserved);
   }
 
   r = _open_db(true);
@@ -5130,6 +5237,10 @@ int BlueStore::mkfs()
 	bl.append(stringify(OMAP_PER_PG));
       }
       t->set(PREFIX_SUPER, "per_pool_omap", bl);
+    }
+
+    if (bdev->is_smr()) {
+      zoned.mkfs_super(t);
     }
 
     ondisk_format = latest_ondisk_format;
@@ -5942,6 +6053,15 @@ int BlueStore::_mount()
     }
   });
 
+  if (bdev->is_smr() && zoned.get_lost_write_zones()) {
+    // Not in _open_db_and_around(): fsck opens the store the same way, and
+    // it has to get far enough to report this.
+    derr << __func__ << " " << zoned.get_lost_write_zones()
+	 << " zone(s) miss data that was committed, see the log above;"
+	 << " not mounting" << dendl;
+    return -EIO;
+  }
+
   r = _upgrade_super();
   if (r < 0) {
     return r;
@@ -5969,6 +6089,10 @@ int BlueStore::_mount()
       _kv_stop();
     }
   });
+
+  if (bdev->is_smr()) {
+    zoned.cleaner_start();
+  }
 
   mempool_thread.init();
 
@@ -6010,6 +6134,10 @@ int BlueStore::umount()
 
   if (!_kv_only) {
     mempool_thread.shutdown();
+    if (bdev->is_smr()) {
+      dout(20) << __func__ << " stopping zone cleaner thread" << dendl;
+      zoned.cleaner_stop();
+    }
     dout(20) << __func__ << " stopping kv thread" << dendl;
     _kv_stop();
     // skip cache cleanup step on fast shutdown
@@ -6087,6 +6215,9 @@ int BlueStore::_fsck_check_extents(
 {
   dout(30) << __func__ << " " << ctx_descr << ", extents " << extents << dendl;
   int errors = 0;
+  // only a zoned device has a conventional region
+  const uint64_t conventional_size =
+    bdev->is_smr() ? bdev->get_conventional_region_size() : 0;
   for (auto e : extents) {
     if (!e.is_valid())
       continue;
@@ -6119,6 +6250,16 @@ int BlueStore::_fsck_check_extents(
       if (e.end() > bdev->get_size()) {
         derr << "fsck error:  " << ctx_descr << ", extent " << e
 	     << " past end of block device" << dendl;
+        ++errors;
+      }
+      // On a zoned device all data is in the sequential zones: the
+      // conventional region belongs to BlueFS.  The zone checks start at the
+      // first sequential zone, so an extent here would go unseen.  As for an
+      // extent past the end of the device, there is no repair of its own:
+      // the repair of a stray shared blob removes such a blob.
+      if (e.offset < conventional_size) {
+        derr << "fsck error:  " << ctx_descr << ", extent " << e
+	     << " in the conventional region of a zoned device" << dendl;
         ++errors;
       }
     }
@@ -6419,6 +6560,7 @@ BlueStore::OnodeRef BlueStore::fsck_check_objects_shallow(
     &ctx.expected_pool_statfs[pool_id] :
     &ctx.expected_store_statfs;
 
+  map<uint32_t, uint64_t> zone_first_offsets;  // for zoned/smr devices
 
   dout(10) << __func__ << "  " << oid << dendl;
   OnodeRef o;
@@ -6487,6 +6629,10 @@ BlueStore::OnodeRef BlueStore::fsck_check_objects_shallow(
     pool_fsck_stat->stored += l.length;
     ceph_assert(l.blob);
     const bluestore_blob_t& blob = l.blob->get_blob();
+
+    if (bdev->is_smr() && depth != FSCK_SHALLOW) {
+      zoned.fsck_note_blob(blob, zone_first_offsets);
+    }
 
     auto& ref = ref_map[l.blob];
     if (ref.is_empty()) {
@@ -6621,6 +6767,10 @@ BlueStore::OnodeRef BlueStore::fsck_check_objects_shallow(
           sbm.erase(it1);
         }
       }
+    }
+
+    if (bdev->is_smr() && depth != FSCK_SHALLOW) {
+      zoned.fsck_note_refs(o, zone_first_offsets, ctx.zone_refs);
     }
 
     if (broken) {
@@ -7043,6 +7193,70 @@ void BlueStore::_fsck_check_object_omap(FSCKDepth depth,
   }
 }
 
+// The second pass of the zone ref check.  The first pass, during the walk
+// of the objects, has only found the zones whose zone ref keys and objects
+// do not match.  Walk the objects once more, and check each zone ref of
+// these zones.  A store without such damage has no such zone, and no
+// second pass.
+void BlueStore::_fsck_recheck_zone_refs(
+  BlueStoreZoned::fsck_zone_refs_t& zone_refs,
+  BlueStoreRepairer* repairer,
+  int64_t& errors)
+{
+  int64_t errors_before = errors;
+  if (!zoned.fsck_load_bad_zones(zone_refs)) {
+    return;
+  }
+  auto it = db->get_iterator(PREFIX_OBJ, KeyValueDB::ITERATOR_NOCACHE);
+  if (it) {
+    CollectionRef c;
+    for (it->lower_bound(string()); it->valid(); it->next()) {
+      // the first pass has reported what is skipped here
+      if (is_extent_shard_key(it->key())) {
+	continue;
+      }
+      ghobject_t oid;
+      if (get_key_object(it->key(), &oid) < 0) {
+	continue;
+      }
+      if (!c || !c->contains(oid)) {
+	c = nullptr;
+	for (auto& p : coll_map) {
+	  if (p.second->contains(oid)) {
+	    c = p.second;
+	    break;
+	  }
+	}
+	if (!c) {
+	  continue;
+	}
+      }
+      OnodeRef o;
+      try {
+	bluestore_decode::throwing_guard g;
+	o.reset(Onode::create_decode(c, oid, it->key(), it->value(), false,
+				     segment_size != 0));
+	o->extent_map.fault_range(db, 0, OBJECT_MAX_SIZE);
+      } catch (const ceph::buffer::error& e) {
+	continue;
+      }
+      map<uint32_t, uint64_t> zone_first_offsets;
+      for (auto& l : o->extent_map.extent_map) {
+	zoned.fsck_note_blob(l.blob->get_blob(), zone_first_offsets);
+      }
+      zoned.fsck_check_refs(o, zone_first_offsets, &zone_refs, repairer,
+			    errors);
+    }
+  }
+  zoned.fsck_check_stray_refs(zone_refs, repairer, errors);
+  if (errors == errors_before) {
+    // the sums of a zone differ, but each of its zone refs is fine
+    derr << "fsck warning: " << zone_refs.bad_zones.size()
+	 << " zone(s) failed the quick check of the zone refs, but no zone"
+	 << " ref is wrong" << dendl;
+  }
+}
+
 void BlueStore::_fsck_check_objects(
   FSCKDepth depth,
   BlueStore::FSCK_ObjectCtx& ctx)
@@ -7443,7 +7657,7 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
   size_t sb_ref_mismatches = 0;
 
   /// map of oid -> (first_)offset for each zone
-  std::vector<std::unordered_map<ghobject_t, uint64_t>> zone_refs;   // FIXME: this may be a lot of RAM!
+  BlueStoreZoned::fsck_zone_refs_t zone_refs;
 
   uint64_t num_objects = 0;
   uint64_t num_extents = 0;
@@ -7602,6 +7816,10 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
     goto out_scan;
   }
 
+  if (bdev->is_smr()) {
+    zoned.fsck_load(depth == FSCK_SHALLOW, repair, repairer, zone_refs, errors);
+  }
+
   dout(1) << __func__ << " checking shared_blobs (phase 1)" << dendl;
   it = db->get_iterator(PREFIX_SHARED_BLOB, KeyValueDB::ITERATOR_NOCACHE);
   if (it) {
@@ -7665,6 +7883,11 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
       repair ? &repairer : nullptr);
 
     _fsck_check_objects(depth, ctx);
+  }
+
+  if (bdev->is_smr() && depth != FSCK_SHALLOW) {
+    dout(1) << __func__ << " checking zone refs" << dendl;
+    _fsck_recheck_zone_refs(zone_refs, repair ? &repairer : nullptr, errors);
   }
 
   sb_ref_mismatches = sb_ref_counts.count_non_zero();
@@ -8142,7 +8365,11 @@ int BlueStore::_fsck_on_open(BlueStore::FSCKDepth depth, bool repair, bluestore_
     }
 
     // skip freelist vs allocated compare when we have Null fm
-    if (!fm->is_null_manager()) {
+    if (!fm->is_null_manager() && freelist_type == "zoned") {
+      dout(1) << __func__ << " checking freelist vs allocated" << dendl;
+      zoned.fsck_check_zones(used_blocks, alloc_size,
+			     repair ? &repairer : nullptr, errors);
+    } else if (!fm->is_null_manager()) {
       dout(1) << __func__ << " checking freelist vs allocated" << dendl;
       if (!bdev->supported_bdev_label()) {
         // it should be 0 labels if labels are not supported
@@ -8331,7 +8558,7 @@ void BlueStore::inject_no_shared_blob_key()
   db->submit_transaction_sync(txn);
 };
 
-void BlueStore::inject_stray_shared_blob_key(uint64_t sbid)
+void BlueStore::inject_stray_shared_blob_key(uint64_t sbid, uint64_t offset)
 {
   KeyValueDB::Transaction txn;
   txn = db->get_transaction();
@@ -8341,7 +8568,7 @@ void BlueStore::inject_stray_shared_blob_key(uint64_t sbid)
   string key;
   get_shared_blob_key(sbid, &key);
   bluestore_shared_blob_t persistent(sbid);
-  persistent.ref_map.get(0xdead0000, min_alloc_size);
+  persistent.ref_map.get(offset, min_alloc_size);
   bufferlist bl;
   encode(persistent, bl);
   dout(20) << __func__ << " sbid " << sbid
@@ -8968,10 +9195,10 @@ BlueStore::CollectionRef BlueStore::_get_collection_by_oid(const ghobject_t& oid
 
   // FIXME: we must replace this with something more efficient
 
+  // contains() is false for anything but a PG collection and the meta
+  // collection, so every collection can be asked.
   for (auto& i : coll_map) {
-    spg_t spgid;
-    if (i.first.is_pg(&spgid) &&
-	i.second->contains(oid)) {
+    if (i.second->contains(oid)) {
       return i.second;
     }
   }
@@ -10951,6 +11178,44 @@ int BlueStore::_open_super_meta()
   _check_no_db_sharding_alert();
   _check_legacy_min_alloc_size_alert();
 
+  // smr fields
+  {
+    bufferlist bl;
+    int r = db->get(PREFIX_SUPER, "zone_size", &bl);
+    if (r >= 0) {
+      auto p = bl.cbegin();
+      decode(zoned.zone_size, p);
+      dout(1) << __func__ << " zone_size 0x" << std::hex << zoned.zone_size << std::dec << dendl;
+      if (!bdev->is_smr()) {
+	derr << __func__ << " the store is zoned, but the device is not handled"
+	     << " as a zoned device" << dendl;
+	return -EIO;
+      }
+    } else if (bdev->is_smr()) {
+      derr << __func__ << " the device is a host-managed zoned device, but the"
+	   << " store is not zoned" << dendl;
+      return -EIO;
+    }
+  }
+  {
+    bufferlist bl;
+    int r = db->get(PREFIX_SUPER, "first_sequential_zone", &bl);
+    if (r >= 0) {
+      auto p = bl.cbegin();
+      decode(zoned.first_sequential_zone, p);
+      dout(1) << __func__ << " first_sequential_zone 0x" << std::hex
+	      << zoned.first_sequential_zone << std::dec << dendl;
+      if (!bdev->is_smr()) {
+	derr << __func__ << " the store is zoned, but the device is not handled"
+	     << " as a zoned device" << dendl;
+	return -EIO;
+      }
+    } else if (bdev->is_smr()) {
+      derr << __func__ << " the store has no first_sequential_zone" << dendl;
+      return -EIO;
+    }
+  }
+
   _set_per_pool_omap();
 
   _open_statfs();
@@ -11397,6 +11662,10 @@ void BlueStore::_txc_finalize_kv(TransContext *txc, KeyValueDB::Transaction t)
     }
   }
 
+  if (bdev->is_smr()) {
+    zoned.txc_finalize_kv(txc);
+  }
+
   _txc_update_store_statfs(txc);
 }
 
@@ -11577,7 +11846,11 @@ void BlueStore::_txc_release_alloc(TransContext *txc)
                !alloc)) {
       goto out;
   }
-  discard_queued = bdev->try_discard(txc->released);
+  // A sequential zone is reclaimed as a whole by a zone reset, so there is
+  // nothing to discard on a zoned device.  An async discard would also give
+  // the space back to the allocator at some later time, and the zone cleaner
+  // cannot reset a zone before that.
+  discard_queued = !bdev->is_smr() && bdev->try_discard(txc->released);
   // if async discard succeeded, will do alloc->release when discard callback
   // else we should release here
   if (!discard_queued) {
@@ -12501,6 +12774,22 @@ int BlueStore::queue_transactions(
   OpSequencer *osr = c->osr.get();
   dout(10) << __func__ << " ch " << c << " " << c->cid << dendl;
 
+  // With HM-SMR drives (and ZNS SSDs) we want the I/O allocation and I/O
+  // submission to happen atomically because if I/O submission happens in a
+  // different order than I/O allocation, we end up issuing non-sequential
+  // writes to the drive.  This is a temporary solution until ZONE APPEND
+  // support matures in the kernel.  For more information please see:
+  // https://www.usenix.org/conference/vault20/presentation/bjorling
+  //
+  // The guard also releases the lock when _txc_add_transaction() throws
+  // (objectstore_debug_throw_on_failed_txc), so the next writer is not
+  // blocked forever.
+  std::unique_lock atomic_alloc_and_submit_guard(
+    zoned.atomic_alloc_and_submit_lock, std::defer_lock);
+  if (bdev->is_smr()) {
+    atomic_alloc_and_submit_guard.lock();
+  }
+
   // prepare
   TransContext *txc = _txc_create(static_cast<Collection*>(ch.get()), osr,
 				  &on_commit, op);
@@ -12565,6 +12854,10 @@ int BlueStore::queue_transactions(
 
   // execute (start)
   _txc_state_proc(txc);
+
+  if (atomic_alloc_and_submit_guard.owns_lock()) {
+    atomic_alloc_and_submit_guard.unlock();
+  }
 
   // we're immediately readable (unlike FileStore)
   for (auto c : on_applied_sync) {
@@ -13097,6 +13390,17 @@ void BlueStore::_do_write_small(
   // direct/deferred write (the latter for extents including or higher
   // than 'offset' only).
   o->extent_map.fault_range(db, min_off, offset + max_bsize - min_off);
+
+  // On zoned devices, the first goal is to support non-overwrite workloads,
+  // such as RGW, with large, aligned objects.  Therefore, for user writes
+  // _do_write_small should not trigger.  OSDs, however, write and update a tiny
+  // amount of metadata, such as OSD maps, to disk.  For those cases, we
+  // temporarily just pad them to min_alloc_size and write them to a new place
+  // on every update.
+  if (bdev->is_smr()) {
+    zoned.do_write_small(c, o, offset, length, alloc_len, bl, wctx);
+    return;
+  }
 
   if (!wctx->full_write) {
     alloc_len = _do_write_small_with_maybe_blob_reuse(txc,
@@ -14055,6 +14359,12 @@ void BlueStore::_wctx_finish(
   WriteContext *wctx,
   set<SharedBlob*> *maybe_unshared_blobs)
 {
+  bool is_smr = bdev && bdev->is_smr();
+  if (is_smr) {
+    zoned.wctx_note_writes(txc, o, wctx);
+  }
+  set<uint32_t> zones_with_releases;
+
   auto oep = wctx->old_extents.begin();
   while (oep != wctx->old_extents.end()) {
     auto &lo = *oep;
@@ -14082,6 +14392,14 @@ void BlueStore::_wctx_finish(
 	  b->get_shared_blob()->put_ref(
 	    e.offset, e.length, &final,
 	    unshare_ptr);
+	  // we also drop zone ref for shared blob extents
+	  if (is_smr && e.is_valid()) {
+	    for_each_zone_in_range(
+	      e.offset, e.length, zoned.zone_size,
+	      [&](uint32_t zone, uint64_t) {
+		zones_with_releases.insert(zone);
+	      });
+	  }
 	}
 	if (unshare) {
 	  ceph_assert(maybe_unshared_blobs);
@@ -14103,6 +14421,13 @@ void BlueStore::_wctx_finish(
       if (blob.is_compressed()) {
         txc->statfs_delta.compressed_allocated() -= e.length;
       }
+      if (is_smr && e.is_valid()) {
+	for_each_zone_in_range(
+	  e.offset, e.length, zoned.zone_size,
+	  [&](uint32_t zone, uint64_t) {
+	    zones_with_releases.insert(zone);
+	  });
+      }
     }
 
     if (b->is_spanning() && !b->is_referenced() && lo.blob_empty) {
@@ -14111,6 +14436,10 @@ void BlueStore::_wctx_finish(
       o->extent_map.spanning_blob_map.erase(b->id);
     }
     delete &lo;
+  }
+
+  if (!zones_with_releases.empty()) {
+    zoned.wctx_drop_refs(txc, o, zones_with_releases);
   }
 }
 
@@ -14277,7 +14606,12 @@ int BlueStore::_do_gc(
   WriteContext wctx_gc;
   wctx_gc.fork(wctx); // make a clone for garbage collection
 
-  auto & extents_to_collect = wctx.extents_to_gc;
+  interval_set<uint64_t> zoned_units;
+  if (bdev->is_smr()) {
+    zoned.gc_whole_units(o, wctx.extents_to_gc, &zoned_units);
+  }
+  auto & extents_to_collect =
+    bdev->is_smr() ? zoned_units : wctx.extents_to_gc;
   for (auto it = extents_to_collect.begin();
        it != extents_to_collect.end();
        ++it) {
@@ -14448,6 +14782,13 @@ int BlueStore::_do_write_v2(
 
   WriteContext wctx;
   _choose_write_options(c, o, fadvise_flags, &wctx);
+  // For zoned/SMR devices, collect the physical extents this write allocates
+  // and releases so we can maintain the per-zone cleaner references afterwards
+  // (the v2 path does not go through _wctx_finish()).
+  const bool is_smr = bdev->is_smr();
+  PExtentVector zoned_allocated, zoned_released;
+  PExtentVector* z_alloc = is_smr ? &zoned_allocated : nullptr;
+  PExtentVector* z_rel = is_smr ? &zoned_released : nullptr;
   if (wctx.compressor) {
     uint32_t end = offset + length;
     uint32_t segment_size = o->onode.segment_size;
@@ -14462,7 +14803,7 @@ int BlueStore::_do_write_v2(
         bufferlist chunk;
         bl.splice(0, write_length, &chunk);
         _do_write_v2_compressed(txc, c, o, wctx, write_offset, write_length, chunk,
-                                this_segment_begin, this_segment_end);
+                                this_segment_begin, this_segment_end, z_alloc, z_rel);
         write_offset += write_length;
       };
     } else {
@@ -14470,7 +14811,7 @@ int BlueStore::_do_write_v2(
       uint32_t scan_left = offset < scan_range ? 0: offset - scan_range;
       uint32_t scan_right = end + scan_range;
       _do_write_v2_compressed(txc, c, o, wctx, offset, length, bl,
-                              scan_left, scan_right);
+                              scan_left, scan_right, z_alloc, z_rel);
     }
   } else {
     // normal uncompressed path
@@ -14482,6 +14823,21 @@ int BlueStore::_do_write_v2(
     wr.do_write(offset, bl);
     o->extent_map.dirty_range(wr.left_affected_range, wr.right_affected_range - wr.left_affected_range);
     o->extent_map.maybe_reshard(wr.left_affected_range, wr.right_affected_range);
+    if (is_smr) {
+      const auto& a = wr.get_allocated();
+      const auto& rl = wr.get_released();
+      zoned_allocated.insert(zoned_allocated.end(), a.begin(), a.end());
+      zoned_released.insert(zoned_released.end(), rl.begin(), rl.end());
+      const auto& so = wr.get_shared_overwritten();
+      zoned_released.insert(zoned_released.end(), so.begin(), so.end());
+    }
+  }
+  // The v2 write path does not go through _wctx_finish(), so it never updates
+  // the per-zone cleaner references the zoned GC relies on.  Maintain them from
+  // the extents this write allocated, and the ones it released or wrote over
+  // in a shared blob: the object may have left the zone of each of them.
+  if (is_smr) {
+    zoned.update_zone_refs(txc, o, zoned_allocated, zoned_released);
   }
   return r;
 }
@@ -14493,7 +14849,8 @@ int BlueStore::_do_write_v2_compressed(
   WriteContext& wctx,
   uint32_t offset, uint32_t length,
   ceph::buffer::list& input_bl,
-  uint32_t scan_left, uint32_t scan_right)
+  uint32_t scan_left, uint32_t scan_right,
+  PExtentVector* zoned_allocated, PExtentVector* zoned_released)
 {
   o->extent_map.fault_range(db, scan_left, scan_right - scan_left);
   if (!c->estimator) c->estimator.reset(create_estimator());
@@ -14545,6 +14902,14 @@ int BlueStore::_do_write_v2_compressed(
     }
     changes_start = std::min(changes_start, wr.left_affected_range);
     changes_end = std::max(changes_end, wr.right_affected_range);
+    if (zoned_allocated) {
+      const auto& a = wr.get_allocated();
+      const auto& rl = wr.get_released();
+      zoned_allocated->insert(zoned_allocated->end(), a.begin(), a.end());
+      zoned_released->insert(zoned_released->end(), rl.begin(), rl.end());
+      const auto& so = wr.get_shared_overwritten();
+      zoned_released->insert(zoned_released->end(), so.begin(), so.end());
+    }
   }
   estimator->finish();
   o->extent_map.compress_extent_map(changes_start, changes_end - changes_start);
@@ -15300,6 +15665,10 @@ int BlueStore::_do_clone_range(
     oldo->extent_map.dup(this, txc, c, oldo, newo, srcoff, length, dstoff);
   }
 
+  if (bdev->is_smr()) {
+    zoned.clone_range_refs(txc, newo, dstoff, length);
+  }
+
   _dump_onode<30>(cct, *oldo);
   _dump_onode<30>(cct, *newo);
   return 0;
@@ -15405,6 +15774,10 @@ int BlueStore::_rename(TransContext *txc,
   // it from the cache before this txc commits (or else someone may come along
   // and read newo's metadata via the old name).
   txc->note_modified_object(oldo);
+
+  if (bdev->is_smr()) {
+    zoned.rename_refs(txc, oldo, newo);
+  }
 
  out:
   logger->tinc_with_max(l_bluestore_rename_lat, mono_clock::now() - start);
@@ -16560,6 +16933,31 @@ bool BlueStoreRepairer::fix_spanning_blobs(
   return true;
 }
 
+void BlueStoreRepairer::fix_onode(
+  KeyValueDB* db,
+  std::function<void(KeyValueDB::Transaction)> f,
+  size_t repairs)
+{
+  std::lock_guard l(lock);
+  if (!fix_onode_txn) {
+    fix_onode_txn = db->get_transaction();
+  }
+  f(fix_onode_txn);
+  to_repair_cnt += repairs;
+}
+
+void BlueStoreRepairer::fix_freelist(
+  KeyValueDB* db,
+  std::function<void(KeyValueDB::Transaction)> f)
+{
+  std::lock_guard l(lock);
+  if (!fix_fm_leaked_txn) {
+    fix_fm_leaked_txn = db->get_transaction();
+  }
+  f(fix_fm_leaked_txn);
+  ++to_repair_cnt;
+}
+
 bool BlueStoreRepairer::preprocess_misreference(KeyValueDB *db)
 {
   //NB: not for use in multithreading mode!!!
@@ -17060,6 +17458,7 @@ Allocator* BlueStore::create_bitmap_allocator(uint64_t bdev_size) {
   // create allocator
   uint64_t alloc_size = min_alloc_size;
   Allocator* alloc = Allocator::create(cct, "bitmap", bdev_size, alloc_size,
+				       zoned.zone_size, zoned.first_sequential_zone,
 				       "recovery");
   if (alloc) {
     return alloc;
