@@ -23,7 +23,8 @@ Current status (restored support)
 ---------------------------------
 
 Zoned BlueStore works on host-managed SMR drives.  BlueFS/RocksDB are kept in
-the conventional zones at the start of the drive.
+the conventional zones at the start of the drive.  If the last sequential zone
+is smaller than the others, it is left unused.
 
 Inline compression is supported on zoned data devices.  Compressed blobs are
 immutable, allocation-unit aligned and garbage-collected, which already matches

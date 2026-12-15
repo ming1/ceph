@@ -92,10 +92,8 @@ int HMSMRDevice::_post_open()
     goto fail;
   }
   zone_size = zbd_zone_len(&zones[0]);
-  if (zone_size == 0 || size % zone_size) {
-    derr << __func__ << " " << path << " size 0x" << std::hex << size
-	 << " is not a multiple of the zone size 0x" << zone_size << std::dec
-	 << dendl;
+  if (zone_size == 0) {
+    derr << __func__ << " " << path << " reports a zone size of 0" << dendl;
     r = -EINVAL;
     goto fail;
   }
@@ -114,6 +112,23 @@ int HMSMRDevice::_post_open()
   }
   conventional_region_size = nr_zones * zone_size;
 
+  // Linux allows a last zone smaller than the others (a runt zone).  The
+  // allocator and the freelist work in zones of one size, so leave it unused,
+  // as dm-zoned does.  refresh_size() does the same when the size is read
+  // again, e.g. by bluefs-bdev-expand.
+  if (size % zone_size) {
+    dout(1) << __func__ << " " << path << " leaving the last zone unused: 0x"
+	    << std::hex << size % zone_size
+	    << " bytes, smaller than the zone size 0x" << zone_size << std::dec
+	    << dendl;
+    size -= size % zone_size;
+  }
+  if (size <= conventional_region_size) {
+    derr << __func__ << " " << path << " has no sequential zones" << dendl;
+    r = -EINVAL;
+    goto fail;
+  }
+
   dout(10) << __func__ << " setting zone size to " << zone_size
 	   << " and conventional region size to " << conventional_region_size
            << dendl;
@@ -126,6 +141,15 @@ fail:
   return r;
 }
 
+int HMSMRDevice::refresh_size()
+{
+  int r = KernelDevice::refresh_size();
+  // zone_size is 0 until _post_open(), which rounds the size the first time
+  if (r == 0 && zone_size) {
+    size -= size % zone_size;
+  }
+  return r;
+}
 
 void HMSMRDevice::_pre_close()
 {

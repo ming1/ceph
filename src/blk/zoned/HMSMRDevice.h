@@ -40,6 +40,7 @@ public:
   // open/close hooks for libzbd
   int _post_open() override;
   void _pre_close() override;
+  int refresh_size() override;
 
   // smr-specific methods
   bool is_smr() const final { return true; }
