@@ -60,6 +60,14 @@ of the sequential zones falls to ``bluestore_zoned_cleaner_min_free_ratio``
 A higher ratio reclaims earlier, but moves more live data.  Keep it above the
 free space the full ratios leave.
 
+Lost writes
+~~~~~~~~~~~
+
+If a zone on the device misses data that BlueStore committed (the drive lost
+acknowledged writes, or another tool reset the zone), the OSD fails to mount
+with ``EIO`` and ``repair`` cannot fix it: redeploy the OSD (see
+:ref:`rados-replacing-an-osd`) and check the drive.
+
 The first patch in these series enabled writing data to HM-SMR drives.  This
 patch introduces ZonedFreelistManger, a FreelistManager implementation that
 passes enough information to ZonedAllocator to correctly initialize state of

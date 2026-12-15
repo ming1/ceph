@@ -6058,7 +6058,7 @@ int BlueStore::_mount()
     // it has to get far enough to report this.
     derr << __func__ << " " << zoned.get_lost_write_zones()
 	 << " zone(s) miss data that was committed, see the log above;"
-	 << " not mounting" << dendl;
+	 << " not mounting, redeploy this OSD" << dendl;
     return -EIO;
   }
 
