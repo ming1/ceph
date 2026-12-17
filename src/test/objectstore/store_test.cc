@@ -14393,6 +14393,8 @@ TEST_P(StoreTestSpecificAUSize, ZonedCleanerWakeTest) {
   }
   SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0.25");
   SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "600");
+  // no idle cleaning, which could clean the zones before the floor
+  SetVal(g_conf(), "bluestore_zoned_cleaner_idle_free_ratio", "0");
   g_conf().apply_changes(nullptr);
   StartDeferred(4096);
 
@@ -14499,6 +14501,8 @@ TEST_P(StoreTestSpecificAUSize, ZonedClientWaitTest) {
   }
   SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0");
   SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "600");
+  // no idle cleaning, which could free the space the clients wait for
+  SetVal(g_conf(), "bluestore_zoned_cleaner_idle_free_ratio", "0");
   g_conf().apply_changes(nullptr);
   StartDeferred(4096);
 
@@ -14594,6 +14598,213 @@ TEST_P(StoreTestSpecificAUSize, ZonedClientWaitTest) {
 
   ASSERT_NO_FATAL_FAILURE(
     zoned_remove_if(store.get(), ch, cid, name, nobj, kept));
+  {
+    ObjectStore::Transaction t;
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+// Between the floor of the cleaner and bluestore_zoned_cleaner_idle_free_ratio
+// of free space, the cleaner cleans while the store is idle, and only zones
+// with little live data.  A client read or write stops it between two
+// objects, and it goes on once the store is idle again.  Its timer is at
+// 600 s, so only idle cleaning can clean here.
+TEST_P(StoreTestSpecificAUSize, ZonedIdleCleanTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0.25");
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "600");
+  SetVal(g_conf(), "bluestore_zoned_cleaner_idle_free_ratio", "0.5");
+  SetVal(g_conf(), "bluestore_zoned_cleaner_idle_max_live_ratio", "0.25");
+  SetVal(g_conf(), "bluestore_zoned_cleaner_idle_ms", "1000");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+
+  zoned_space_t sp;
+  zoned_test_space(store.get(), 1, 16, "half", &sp);
+  if (IsSkipped()) {
+    return;
+  }
+  const uint64_t small_size = 4096;
+  const unsigned small_per_zone = sp.zone_size / small_size;
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto patterns = zoned_patterns();
+  auto content = [&](unsigned i) { return patterns[i % 8]; };
+  auto small = [&](unsigned i) {
+    bufferlist bl;
+    bl.substr_of(patterns[i % 8], 0, small_size);
+    return bl;
+  };
+  auto available = [&]() { return zoned_available(store.get()); };
+  auto write = [&](const ghobject_t& o, bufferlist bl) {
+    ObjectStore::Transaction t;
+    t.write(cid, o, 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  };
+  auto remove_if = [&](const char *name, unsigned n, auto pred) {
+    zoned_remove_if(store.get(), ch, cid, name, n, pred);
+  };
+  auto check = [&](const ghobject_t& o, bufferlist expected) {
+    bufferlist in;
+    r = store->read(ch, o, 0, expected.length(), in);
+    ASSERT_EQ((int)expected.length(), r) << o;
+    ASSERT_TRUE(bl_eq(expected, in)) << o;
+  };
+  unsigned nfill = 0;
+  auto write_fill = [&]() {
+    ASSERT_LT(nfill, sp.nseq * sp.per_zone);
+    ASSERT_NO_FATAL_FAILURE(write(zoned_oid("fill", nfill), content(nfill)));
+    ++nfill;
+  };
+  // fill the zone that is being written, so that the next object starts a
+  // zone
+  auto finish_zone = [&]() {
+    while ((sp.seq_size - available()) % sp.zone_size) {
+      ASSERT_NO_FATAL_FAILURE(write_fill());
+    }
+  };
+  const PerfCounters* logger = store->get_perf_counters();
+  auto counter = [&](int idx) { return logger->get(idx); };
+  // true once pred() is, false if that takes longer than secs seconds
+  auto wait_until = [](auto pred, int secs) {
+    for (int i = 0; i < secs * 1000 && !pred(); ++i) {
+      usleep(1000);
+    }
+    return pred();
+  };
+  const uint64_t floor_zones = counter(l_bluestore_zoned_cleaner_floor_zones);
+  const uint64_t idle_zones = counter(l_bluestore_zoned_cleaner_idle_zones);
+
+  // Zone A keeps one object in ten, so it is 10% live.  Zone B keeps six in
+  // ten, 60% live.
+  auto kept_a = [](unsigned i) { return i % 10 == 0; };
+  auto kept_b = [](unsigned i) { return i % 10 < 6; };
+  ASSERT_NO_FATAL_FAILURE(finish_zone());
+  for (unsigned i = 0; i < sp.per_zone; ++i) {
+    ASSERT_NO_FATAL_FAILURE(write(zoned_oid("a", i), content(i)));
+  }
+  for (unsigned i = 0; i < sp.per_zone; ++i) {
+    ASSERT_NO_FATAL_FAILURE(write(zoned_oid("b", i), content(i)));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+    remove_if("a", sp.per_zone, [&](unsigned i) { return !kept_a(i); }));
+  ASSERT_NO_FATAL_FAILURE(
+    remove_if("b", sp.per_zone, [&](unsigned i) { return !kept_b(i); }));
+
+  // Then free space into the idle band, which is half of the space or less,
+  // but more than the floor.  Two zones into it, so that it stays there when
+  // zone A is reset.
+  while (available() > sp.seq_size / 2 - 2 * sp.zone_size) {
+    ASSERT_NO_FATAL_FAILURE(write_fill());
+  }
+  const uint64_t in_band = available();
+  ASSERT_GT(in_band, sp.seq_size / 4);
+
+  // Once the store is idle, the cleaner resets zone A.  Zone B has too much
+  // live data, and stays.
+  ASSERT_TRUE(wait_until([&] {
+    return counter(l_bluestore_zoned_cleaner_idle_zones) > idle_zones;
+  }, 30)) << "no zone was cleaned while the store was idle";
+  sleep(3);
+  EXPECT_EQ(idle_zones + 1, counter(l_bluestore_zoned_cleaner_idle_zones));
+  EXPECT_EQ(floor_zones, counter(l_bluestore_zoned_cleaner_floor_zones));
+  EXPECT_GE(available(), in_band + sp.zone_size / 2);
+
+  // Zone C has small objects, of which one in five is kept, so that cleaning
+  // it takes long enough for a client to come back meanwhile.
+  auto kept_c = [](unsigned i) { return i % 5 == 0; };
+  ASSERT_NO_FATAL_FAILURE(finish_zone());
+  for (unsigned i = 0; i < small_per_zone; i += 64) {
+    ObjectStore::Transaction t;
+    for (unsigned k = i; k < i + 64; ++k) {
+      bufferlist bl = small(k);
+      t.write(cid, zoned_oid("c", k), 0, bl.length(), bl);
+    }
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+    remove_if("c", small_per_zone, [&](unsigned i) { return !kept_c(i); }));
+  ASSERT_GT(available(), sp.seq_size / 4);
+
+  // When the cleaner moves data, a client write stops it, and the zone is
+  // not reset.
+  auto cleaning = [&]() {
+    uint64_t moved = counter(l_bluestore_zoned_cleaner_moved_bytes);
+    return wait_until([&] {
+      return counter(l_bluestore_zoned_cleaner_moved_bytes) > moved;
+    }, 30);
+  };
+  ASSERT_TRUE(cleaning()) << "zone C was not cleaned while the store was idle";
+  uint64_t stops = counter(l_bluestore_zoned_cleaner_idle_stopped);
+  ASSERT_NO_FATAL_FAILURE(write(zoned_oid("x", 0), small(0)));
+  ASSERT_TRUE(wait_until([&] {
+    return counter(l_bluestore_zoned_cleaner_idle_stopped) > stops;
+  }, 10)) << "a client write did not stop the idle cleaner";
+  EXPECT_EQ(idle_zones + 1, counter(l_bluestore_zoned_cleaner_idle_zones));
+
+  // The cleaner goes on when the store is idle again, and a read stops it
+  // too.
+  ASSERT_TRUE(cleaning()) << "the cleaner did not go on with zone C";
+  stops = counter(l_bluestore_zoned_cleaner_idle_stopped);
+  ASSERT_NO_FATAL_FAILURE(check(zoned_oid("c", 0), small(0)));
+  ASSERT_TRUE(wait_until([&] {
+    return counter(l_bluestore_zoned_cleaner_idle_stopped) > stops;
+  }, 10)) << "a client read did not stop the idle cleaner";
+  EXPECT_EQ(idle_zones + 1, counter(l_bluestore_zoned_cleaner_idle_zones));
+
+  // Left alone, the cleaner resets zone C.
+  ASSERT_TRUE(wait_until([&] {
+    return counter(l_bluestore_zoned_cleaner_idle_zones) > idle_zones + 1;
+  }, 120)) << "zone C was not reset";
+  EXPECT_EQ(floor_zones, counter(l_bluestore_zoned_cleaner_floor_zones));
+
+  auto verify = [&]() {
+    for (unsigned i = 0; i < sp.per_zone; ++i) {
+      if (kept_a(i)) {
+	ASSERT_NO_FATAL_FAILURE(check(zoned_oid("a", i), content(i)));
+      }
+      if (kept_b(i)) {
+	ASSERT_NO_FATAL_FAILURE(check(zoned_oid("b", i), content(i)));
+      }
+    }
+    for (unsigned i = 0; i < small_per_zone; ++i) {
+      if (kept_c(i)) {
+	ASSERT_NO_FATAL_FAILURE(check(zoned_oid("c", i), small(i)));
+      }
+    }
+    for (unsigned i = 0; i < nfill; i += 16) {
+      ASSERT_NO_FATAL_FAILURE(check(zoned_oid("fill", i), content(i)));
+    }
+    ASSERT_NO_FATAL_FAILURE(check(zoned_oid("x", 0), small(0)));
+  };
+  ASSERT_NO_FATAL_FAILURE(verify());
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(false));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  ASSERT_NO_FATAL_FAILURE(verify());
+
+  ASSERT_NO_FATAL_FAILURE(remove_if("a", sp.per_zone, kept_a));
+  ASSERT_NO_FATAL_FAILURE(remove_if("b", sp.per_zone, kept_b));
+  ASSERT_NO_FATAL_FAILURE(remove_if("c", small_per_zone, kept_c));
+  ASSERT_NO_FATAL_FAILURE(
+    remove_if("fill", nfill, [](unsigned) { return true; }));
+  ASSERT_NO_FATAL_FAILURE(remove_if("x", 1, [](unsigned) { return true; }));
   {
     ObjectStore::Transaction t;
     t.remove_collection(cid);

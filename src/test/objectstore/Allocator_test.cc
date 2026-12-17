@@ -1791,4 +1791,38 @@ TEST(ZonedAllocator, no_space_mark_ends_with_a_reset_or_a_release)
   a.mark_zone_no_space(1);
   EXPECT_EQ(-1, a.pick_zone_to_clean(zoned_min_score, zoned_min_saved));
 }
+
+// In idle mode the cleaner takes only zones with a live share of at most r,
+// by asking for a score of at least (1-r)/r.  A zone at exactly r must be
+// taken, and one above it must not.
+TEST(ZonedAllocator, zone_at_min_score_is_picked)
+{
+  ZonedAllocator a(g_ceph_context, zoned_num_zones * zoned_zone_size, zoned_au,
+		   zoned_zone_size, 1, "zoned_test");
+  std::vector<zone_state_t> states(zoned_num_zones);
+  states[1] = zoned_full_zone(zoned_zone_size / 4);
+  states[2] = zoned_full_zone(zoned_zone_size / 4 + zoned_au);
+  a.init_from_zone_pointers(std::move(states));
+
+  const double r = 0.25;
+  EXPECT_EQ(1, a.pick_zone_to_clean((1 - r) / r, zoned_min_saved));
+  a.reset_zone(1);
+  EXPECT_EQ(-1, a.pick_zone_to_clean((1 - r) / r, zoned_min_saved));
+}
+
+// The idle cleaner scans the zones again only when there can be a new zone
+// to clean: after client I/O, or after the dead bytes of a zone went up,
+// which it tells from this sequence number.
+TEST(ZonedAllocator, release_changes_dead_bytes_seq)
+{
+  ZonedAllocator a(g_ceph_context, zoned_num_zones * zoned_zone_size, zoned_au,
+		   zoned_zone_size, 1, "zoned_test");
+  std::vector<zone_state_t> states(zoned_num_zones);
+  states[1] = zoned_full_zone(zoned_zone_size / 2);
+  a.init_from_zone_pointers(std::move(states));
+
+  const uint64_t seq = a.get_dead_bytes_seq();
+  zoned_release(a, 1, zoned_zone_size - zoned_au, zoned_au);
+  EXPECT_NE(seq, a.get_dead_bytes_seq());
+}
 #endif // HAVE_LIBZBD
