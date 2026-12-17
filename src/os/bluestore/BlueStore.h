@@ -289,6 +289,12 @@ enum {
   l_bluestore_runtime_frag_lat,
   l_bluestore_static_frag_lat,
   //****************************************
+
+  // Zoned cleaner
+  //****************************************
+  l_bluestore_zoned_cleaner_floor_zones,
+  l_bluestore_zoned_cleaner_moved_bytes,
+  //****************************************
   l_bluestore_last
 };
 

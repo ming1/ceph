@@ -60,6 +60,14 @@ of the sequential zones falls to ``bluestore_zoned_cleaner_min_free_ratio``
 A higher ratio reclaims earlier, but moves more live data.  Keep it above the
 free space the full ratios leave.
 
+The write that takes free space under the ratio wakes the cleaner.  Otherwise
+the cleaner looks every ``bluestore_cleaner_sleep_interval`` seconds (5 by
+default), which also finds data removed while free space is under the ratio.
+The perf counter ``zoned_cleaner_floor_zones`` counts the zones the cleaner
+reset.  ``zoned_cleaner_moved_bytes`` counts the bytes it rewrote to move live
+data: the whole object extents that had data in those zones, before
+compression.
+
 Lost writes
 ~~~~~~~~~~~
 

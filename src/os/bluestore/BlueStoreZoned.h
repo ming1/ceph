@@ -189,6 +189,11 @@ public:
   void txc_finalize_kv(TransContext *txc);
   void cleaner_start();
   void cleaner_stop();
+  /// wake the cleaner now, not when its sleep ends
+  void cleaner_wake();
+  /// A client transaction took free space from free_before to free_after.
+  /// Wake the cleaner if that took it under the floor.
+  void note_free_space(uint64_t free_before, uint64_t free_after);
   void gc_whole_units(
     OnodeRef& o,
     const interval_set<uint64_t>& extents,
@@ -342,6 +347,18 @@ inline void BlueStoreZoned::cleaner_start()
 }
 
 inline void BlueStoreZoned::cleaner_stop()
+{
+  BLUESTORE_ZONED_STUB;
+}
+
+inline void BlueStoreZoned::cleaner_wake()
+{
+  BLUESTORE_ZONED_STUB;
+}
+
+inline void BlueStoreZoned::note_free_space(
+  uint64_t free_before,
+  uint64_t free_after)
 {
   BLUESTORE_ZONED_STUB;
 }

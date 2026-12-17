@@ -2974,6 +2974,20 @@ void BlueStore::_init_logger()
     "sfl",
     PerfCountersBuilder::PRIO_USEFUL);
 
+  // Zoned cleaner counters
+  //****************************************
+  b.add_u64_counter(l_bluestore_zoned_cleaner_floor_zones,
+    "zoned_cleaner_floor_zones",
+    "Zones the zoned cleaner reset with free space at or below the floor",
+    "zcfz",
+    PerfCountersBuilder::PRIO_USEFUL);
+  b.add_u64_counter(l_bluestore_zoned_cleaner_moved_bytes,
+    "zoned_cleaner_moved_bytes",
+    "Bytes the zoned cleaner rewrote to move data, before compression",
+    "zcmb",
+    PerfCountersBuilder::PRIO_USEFUL,
+    unit_t(UNIT_BYTES));
+
   logger = b.create_perf_counters();
   cct->get_perfcounters_collection()->add(logger);
 }
@@ -12786,8 +12800,10 @@ int BlueStore::queue_transactions(
   // blocked forever.
   std::unique_lock atomic_alloc_and_submit_guard(
     zoned.atomic_alloc_and_submit_lock, std::defer_lock);
+  uint64_t free_before = 0;  // zoned: free space before this transaction
   if (bdev->is_smr()) {
     atomic_alloc_and_submit_guard.lock();
+    free_before = alloc->get_free();
   }
 
   // prepare
@@ -12813,6 +12829,10 @@ int BlueStore::queue_transactions(
   }
 
   _txc_finalize_kv(txc, txc->t);
+
+  if (bdev->is_smr()) {
+    zoned.note_free_space(free_before, alloc->get_free());
+  }
 
 #ifdef WITH_BLKIN
   if (txc->trace) {

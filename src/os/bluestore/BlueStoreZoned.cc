@@ -771,6 +771,29 @@ void BlueStoreZoned::cleaner_stop()
   dout(10) << __func__ << " done" << dendl;
 }
 
+void BlueStoreZoned::cleaner_wake()
+{
+  dout(10) << __func__ << dendl;
+  // Under the lock: the cleaner holds it from its free space check until it
+  // sleeps, so the wakeup cannot fall between the two.
+  std::lock_guard l{zoned_cleaner_lock};
+  zoned_cleaner_cond.notify_all();
+}
+
+void BlueStoreZoned::note_free_space(uint64_t free_before, uint64_t free_after)
+{
+  // The cleaner checks free space when its sleep ends, and a fast device can
+  // write what is left above the floor in that time.  So wake it when a
+  // transaction took free space under the floor.  Not on every transaction
+  // under the floor: a cleaner that finds no zone to clean has walked all
+  // zones.
+  double floor = bstore->cct->_conf->bluestore_zoned_cleaner_min_free_ratio *
+    (bstore->bdev->get_size() - bstore->bdev->get_conventional_region_size());
+  if (free_before > floor && free_after <= floor) {
+    cleaner_wake();
+  }
+}
+
 void BlueStoreZoned::cleaner_thread()
 {
   dout(10) << __func__ << " start" << dendl;
@@ -906,9 +929,11 @@ void BlueStoreZoned::clean_zone(
   f->mark_zone_to_clean_free(zone, bstore->db);
   bstore->bdev->flush();
 
-  // then allow ourselves to start allocating there
+  // then allow ourselves to start allocating there; counted first, so that
+  // the count is up when statfs shows the space
   dout(10) << __func__ << " done cleaning zone 0x" << std::hex << zone << std::dec
 	   << dendl;
+  bstore->logger->inc(l_bluestore_zoned_cleaner_floor_zones);
   a->reset_zone(zone);
 }
 
@@ -1028,10 +1053,13 @@ int BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)
     txc->osd_pool_id = pgid.pool();
   }
 
+  uint64_t moved = 0;
   for (auto& [offset, length] : to_move) {
     int r = bstore->_do_write(txc, cref, o, offset, length, data[offset], 0);
     ceph_assert(r >= 0);
+    moved += length;
   }
+  bstore->logger->inc(l_bluestore_zoned_cleaner_moved_bytes, moved);
   txc->write_onode(o);
 
   bstore->_txc_write_nodes(txc, txc->t);
