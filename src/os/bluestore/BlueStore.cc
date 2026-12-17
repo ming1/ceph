@@ -2978,7 +2978,8 @@ void BlueStore::_init_logger()
   //****************************************
   b.add_u64_counter(l_bluestore_zoned_cleaner_floor_zones,
     "zoned_cleaner_floor_zones",
-    "Zones the zoned cleaner reset with free space at or below the floor",
+    "Zones the zoned cleaner reset with free space at or below the floor, "
+    "or for a waiting client",
     "zcfz",
     PerfCountersBuilder::PRIO_USEFUL);
   b.add_u64_counter(l_bluestore_zoned_cleaner_moved_bytes,
@@ -2987,6 +2988,11 @@ void BlueStore::_init_logger()
     "zcmb",
     PerfCountersBuilder::PRIO_USEFUL,
     unit_t(UNIT_BYTES));
+  b.add_time_avg(l_bluestore_zoned_client_wait_lat,
+    "zoned_client_wait_lat",
+    "Time client transactions waited for the zoned cleaner to free space",
+    "zcwl",
+    PerfCountersBuilder::PRIO_USEFUL);
 
   logger = b.create_perf_counters();
   cct->get_perfcounters_collection()->add(logger);
@@ -12803,6 +12809,7 @@ int BlueStore::queue_transactions(
   uint64_t free_before = 0;  // zoned: free space before this transaction
   if (bdev->is_smr()) {
     atomic_alloc_and_submit_guard.lock();
+    zoned.wait_for_space(atomic_alloc_and_submit_guard, handle);
     free_before = alloc->get_free();
   }
 

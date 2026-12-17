@@ -294,6 +294,7 @@ enum {
   //****************************************
   l_bluestore_zoned_cleaner_floor_zones,
   l_bluestore_zoned_cleaner_moved_bytes,
+  l_bluestore_zoned_client_wait_lat,
   //****************************************
   l_bluestore_last
 };

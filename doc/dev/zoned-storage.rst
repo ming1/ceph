@@ -68,6 +68,15 @@ reset.  ``zoned_cleaner_moved_bytes`` counts the bytes it rewrote to move live
 data: the whole object extents that had data in those zones, before
 compression.
 
+Client writes leave the last ``bluestore_zoned_min_free_zones`` zones (2 by
+default) to the cleaner, so that it always has room to move live data.  While
+less space is free, a client transaction waits until the cleaner has reset a
+zone.  The cleaner then cleans whatever the ratio is, and takes any zone worth
+cleaning.  If it finds nothing to clean, the store is full: the transaction goes
+ahead and fails with ``ENOSPC`` as before.  The perf counter
+``zoned_client_wait_lat`` counts the waits and the time they took, and
+``zoned_cleaner_floor_zones`` also counts the zones reset for a waiting client.
+
 Lost writes
 ~~~~~~~~~~~
 

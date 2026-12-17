@@ -7343,6 +7343,20 @@ options:
   min: 0
   max: 1
   with_legacy: true
+- name: bluestore_zoned_min_free_zones
+  type: uint
+  level: advanced
+  desc: Sequential zones that client writes leave free for the zoned (SMR/ZNS) cleaner
+  long_desc: While less free space than this many zones is left, a client transaction
+    waits until the zoned cleaner has reset a zone, so that the cleaner always has room
+    to move live data. If the cleaner finds nothing to clean, the transaction goes ahead
+    and fails as the store is full.
+  default: 2
+  see_also:
+  - bluestore_zoned_cleaner_min_free_ratio
+  flags:
+  - runtime
+  with_legacy: true
 - name: bluestore_assume_clean_zones
   type: bool
   level: advanced

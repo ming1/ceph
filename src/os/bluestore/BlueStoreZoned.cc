@@ -18,6 +18,8 @@
 // Without it no block device reports is_smr(), and BlueStoreZoned.h has
 // inline stubs instead.
 
+#include <thread>
+
 #include "BlueStore.h"
 #include "BlueStoreZoned.h"
 #include "BlueStore_objects.h"
@@ -750,6 +752,12 @@ void BlueStoreZoned::cleaner_start()
 {
   dout(10) << __func__ << dendl;
   zoned_cleaner_thread.create("bstore_zcleaner");
+  // A client waits for space only while the cleaner runs, see
+  // wait_for_space().  So it runs before mount returns.
+  std::unique_lock l{zoned_cleaner_lock};
+  while (!zoned_cleaner_started) {
+    zoned_cleaner_cond.wait(l);
+  }
 }
 
 void BlueStoreZoned::cleaner_stop()
@@ -762,11 +770,15 @@ void BlueStoreZoned::cleaner_stop()
     }
     zoned_cleaner_stop = true;
     zoned_cleaner_cond.notify_all();
+    zoned_space_cond.notify_all();
   }
   zoned_cleaner_thread.join();
   {
     std::lock_guard l{zoned_cleaner_lock};
     zoned_cleaner_stop = false;
+    // A client that the stop woke up leaves it set, and the next cleaner
+    // would clean greedily for nobody.
+    zoned_space_wanted = false;
   }
   dout(10) << __func__ << " done" << dendl;
 }
@@ -794,6 +806,72 @@ void BlueStoreZoned::note_free_space(uint64_t free_before, uint64_t free_after)
   }
 }
 
+// Clients leave the last zones to the cleaner, so that it always has room to
+// move live data.  The waiting client holds no BlueStore lock, and has no
+// transaction yet, so the cleaner can take the locks it needs and drain the
+// sequencers.
+void BlueStoreZoned::wait_for_space(
+  std::unique_lock<ceph::mutex>& atomic_guard,
+  ThreadPool::TPHandle *handle)
+{
+  auto low = [this] {
+    return bstore->alloc->get_free() <
+      zone_size * bstore->cct->_conf->bluestore_zoned_min_free_zones;
+  };
+  if (!low()) {
+    return;
+  }
+  auto start = ceph::mono_clock::now();
+  bool waited = false;
+  // Free space is read again with the cleaner lock held: a zone reset is
+  // either in it, or changes zoned_space_seq after the read.
+  std::unique_lock l{zoned_cleaner_lock};
+  auto running = [this] {
+    return zoned_cleaner_started && !zoned_cleaner_stop;
+  };
+  while (running() && low()) {
+    dout(10) << __func__ << " free 0x" << std::hex << bstore->alloc->get_free()
+	     << std::dec << ", waiting for the cleaner" << dendl;
+    waited = true;
+    uint64_t seq = zoned_space_seq;
+    atomic_guard.unlock();
+    zoned_space_wanted = true;
+    zoned_cleaner_cond.notify_all();
+    if (handle) {
+      handle->suspend_tp_timeout();
+    }
+    zoned_space_cond.wait(l, [&] {
+      return zoned_space_seq != seq || !running();
+    });
+    if (handle) {
+      handle->reset_tp_timeout();
+    }
+    bool found_nothing = zoned_space_found_nothing;
+    l.unlock();
+    atomic_guard.lock();
+    if (found_nothing) {
+      // Nothing to reclaim: the store is full.  Go ahead, the allocation
+      // fails as it would without the wait.
+      dout(10) << __func__ << " the cleaner found nothing to clean, free 0x"
+	       << std::hex << bstore->alloc->get_free() << std::dec << dendl;
+      break;
+    }
+    l.lock();
+  }
+  if (waited) {
+    bstore->logger->tinc(l_bluestore_zoned_client_wait_lat,
+			 ceph::mono_clock::now() - start);
+  }
+}
+
+void BlueStoreZoned::notify_space_waiters(bool found_nothing)
+{
+  ++zoned_space_seq;
+  zoned_space_found_nothing = found_nothing;
+  zoned_space_wanted = false;  // a client that still needs space says so again
+  zoned_space_cond.notify_all();
+}
+
 void BlueStoreZoned::cleaner_thread()
 {
   dout(10) << __func__ << " start" << dendl;
@@ -816,16 +894,23 @@ void BlueStoreZoned::cleaner_thread()
     // Only garbage-collect under space pressure.  Otherwise the cleaner would
     // relocate still-live data on a mostly-empty device (huge write
     // amplification that steals device bandwidth from client writes) instead
-    // of using the abundant free space as over-provisioning.
+    // of using the abundant free space as over-provisioning.  A client that
+    // waits for space is the most pressure there is: then any zone worth
+    // cleaning is taken (greedy).
     int64_t zone_to_clean = -1;
-    if (a->low_on_space()) {
+    auto mode = zoned_space_wanted ? clean_mode_t::waiter : clean_mode_t::floor;
+    if (mode == clean_mode_t::waiter || a->low_on_space()) {
       // thresholds to trigger cleaning
       // FIXME: fixed values, they should be options
-      float min_score = .05;                // score: bytes saved / bytes moved
+      // score: bytes saved / bytes moved
+      float min_score = mode == clean_mode_t::waiter ? 0 : .05;
       uint64_t min_saved = zone_size / 32;  // min bytes saved to consider cleaning
       zone_to_clean = a->pick_zone_to_clean(min_score, min_saved);
     }
     if (zone_to_clean < 0) {
+      if (mode == clean_mode_t::waiter) {
+	notify_space_waiters(true);
+      }
       if (zoned_cleaner_stop) {
 	break;
       }
@@ -903,14 +988,23 @@ void BlueStoreZoned::clean_zone(
 
   // The drain waits until the transactions have left their sequencers.  The
   // extents a transaction freed go back to the allocator, which raises the
-  // dead bytes of the zone, a moment after that.  So live bytes here are
-  // either data that could not be moved (e.g. live data with no reachable
-  // zone ref), or a release that is not counted yet.
+  // dead bytes of the zone, a moment after that.  So when all was moved,
+  // wait a little for the last release: otherwise a waiting client could be
+  // told that there is nothing to clean while this zone is about to be empty.
+  uint64_t live = a->get_live_bytes(zone);
+  for (int ms = 0; live > 0 && !no_space && ms < 100; ++ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    live = a->get_live_bytes(zone);
+  }
+
+  // Live bytes now are either data that could not be moved (e.g. live data
+  // with no reachable zone ref), or, rarely, a release that is still not
+  // counted.
   //
   // Both get the mark, so that the cleaner does not pick the same zone for
   // ever.  A zone that was emptied is picked again once its last release is
   // counted, see ZonedAllocator::pick_zone_to_clean(), and is reset then.
-  if (uint64_t live = a->get_live_bytes(zone); live > 0) {
+  if (live > 0) {
     dout(10) << __func__ << " zone 0x" << std::hex << zone << " still has 0x"
 	     << live << " live bytes" << std::dec << dendl;
     if (no_space) {
@@ -935,6 +1029,8 @@ void BlueStoreZoned::clean_zone(
 	   << dendl;
   bstore->logger->inc(l_bluestore_zoned_cleaner_floor_zones);
   a->reset_zone(zone);
+  std::lock_guard l{zoned_cleaner_lock};
+  notify_space_waiters(false);
 }
 
 int BlueStoreZoned::clean_some(ghobject_t oid, uint32_t zone)

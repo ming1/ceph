@@ -32,6 +32,7 @@
 #include "include/mempool.h"
 #include "common/ceph_mutex.h"
 #include "common/Thread.h"
+#include "common/WorkQueue.h"
 #include "common/hobject.h"
 #include "kv/KeyValueDB.h"
 
@@ -83,7 +84,22 @@ class BlueStoreZoned {
   ceph::condition_variable zoned_cleaner_cond;
   bool zoned_cleaner_started = false;
   bool zoned_cleaner_stop = false;
+  // Clients that wait for space, see wait_for_space().  Under
+  // zoned_cleaner_lock.
+  ceph::condition_variable zoned_space_cond;
+  /// changes after each zone reset, and after each scan for a waiting client
+  /// that found no zone to clean
+  uint64_t zoned_space_seq = 0;
+  bool zoned_space_found_nothing = false;  ///< the last change was such a scan
+  bool zoned_space_wanted = false;         ///< a client waits for space
 
+  /// why the cleaner cleans, which decides the zones it takes
+  enum class clean_mode_t {
+    floor,   ///< free space is at or below the floor
+    waiter,  ///< a client waits for space: any zone worth cleaning (greedy)
+  };
+  /// tell the clients that wait for space; zoned_cleaner_lock is held
+  void notify_space_waiters(bool found_nothing);
   void cleaner_thread();
   void clean_zone(
     uint64_t zone,
@@ -194,6 +210,13 @@ public:
   /// A client transaction took free space from free_before to free_after.
   /// Wake the cleaner if that took it under the floor.
   void note_free_space(uint64_t free_before, uint64_t free_after);
+  /// Called by a client with atomic_alloc_and_submit_lock held, before it
+  /// allocates.  While less than bluestore_zoned_min_free_zones zones are
+  /// free, release the lock and wait for the cleaner to reset a zone, or to
+  /// find nothing to clean.  The lock is held again on return.
+  void wait_for_space(
+    std::unique_lock<ceph::mutex>& atomic_guard,
+    ThreadPool::TPHandle *handle);
   void gc_whole_units(
     OnodeRef& o,
     const interval_set<uint64_t>& extents,
@@ -359,6 +382,18 @@ inline void BlueStoreZoned::cleaner_wake()
 inline void BlueStoreZoned::note_free_space(
   uint64_t free_before,
   uint64_t free_after)
+{
+  BLUESTORE_ZONED_STUB;
+}
+
+inline void BlueStoreZoned::wait_for_space(
+  std::unique_lock<ceph::mutex>& atomic_guard,
+  ThreadPool::TPHandle *handle)
+{
+  BLUESTORE_ZONED_STUB;
+}
+
+inline void BlueStoreZoned::notify_space_waiters(bool found_nothing)
 {
   BLUESTORE_ZONED_STUB;
 }
