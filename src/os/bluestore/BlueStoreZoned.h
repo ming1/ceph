@@ -20,6 +20,7 @@
 // BlueStoreZoned as a data member.  So nothing here can use a type that is
 // nested in BlueStore.
 
+#include <atomic>
 #include <map>
 #include <set>
 #include <string>
@@ -92,19 +93,33 @@ class BlueStoreZoned {
   uint64_t zoned_space_seq = 0;
   bool zoned_space_found_nothing = false;  ///< the last change was such a scan
   bool zoned_space_wanted = false;         ///< a client waits for space
+  /// the last client read or write, see note_client_io()
+  std::atomic<ceph::mono_time> last_client_io = ceph::mono_clock::zero();
 
   /// why the cleaner cleans, which decides the zones it takes
   enum class clean_mode_t {
     floor,   ///< free space is at or below the floor
     waiter,  ///< a client waits for space: any zone worth cleaning (greedy)
+    idle,    ///< the OSD is idle: only zones with little live data, and it
+	     ///< stops when a client comes back
   };
+  /// free space, in bytes, at the floor of the cleaner and at the top of its
+  /// idle band; the band is empty unless idle > floor
+  struct free_limits_t {
+    double floor;
+    double idle;
+  };
+  free_limits_t free_limits();
   /// tell the clients that wait for space; zoned_cleaner_lock is held
   void notify_space_waiters(bool found_nothing);
+  /// how long until the OSD is idle, zero if it is idle now
+  ceph::signedspan time_to_idle();
   void cleaner_thread();
   void clean_zone(
     uint64_t zone,
     ZonedAllocator *a,
-    ZonedFreelistManager *f
+    ZonedFreelistManager *f,
+    clean_mode_t mode
     );
   /// Move what an object has in a zone to other zones.  0, or an error if
   /// the object was left where it is: -ENOSPC, -EIO.
@@ -208,7 +223,8 @@ public:
   /// wake the cleaner now, not when its sleep ends
   void cleaner_wake();
   /// A client transaction took free space from free_before to free_after.
-  /// Wake the cleaner if that took it under the floor.
+  /// Wake the cleaner if that took it under the floor, or into the idle
+  /// band.
   void note_free_space(uint64_t free_before, uint64_t free_after);
   /// Called by a client with atomic_alloc_and_submit_lock held, before it
   /// allocates.  While less than bluestore_zoned_min_free_zones zones are
@@ -217,6 +233,11 @@ public:
   void wait_for_space(
     std::unique_lock<ceph::mutex>& atomic_guard,
     ThreadPool::TPHandle *handle);
+  /// A client reads or writes.  The cleaner cleans in idle mode only when
+  /// this has not happened for bluestore_zoned_cleaner_idle_ms.
+  void note_client_io() {
+    last_client_io = ceph::mono_clock::now();
+  }
   void gc_whole_units(
     OnodeRef& o,
     const interval_set<uint64_t>& extents,
@@ -393,7 +414,17 @@ inline void BlueStoreZoned::wait_for_space(
   BLUESTORE_ZONED_STUB;
 }
 
+inline BlueStoreZoned::free_limits_t BlueStoreZoned::free_limits()
+{
+  BLUESTORE_ZONED_STUB;
+}
+
 inline void BlueStoreZoned::notify_space_waiters(bool found_nothing)
+{
+  BLUESTORE_ZONED_STUB;
+}
+
+inline ceph::signedspan BlueStoreZoned::time_to_idle()
 {
   BLUESTORE_ZONED_STUB;
 }
@@ -406,7 +437,8 @@ inline void BlueStoreZoned::cleaner_thread()
 inline void BlueStoreZoned::clean_zone(
   uint64_t zone,
   ZonedAllocator *a,
-  ZonedFreelistManager *f
+  ZonedFreelistManager *f,
+  clean_mode_t mode
   )
 {
   BLUESTORE_ZONED_STUB;

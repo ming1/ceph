@@ -182,6 +182,9 @@ void ZonedAllocator::release(const interval_set<uint64_t>& release_set)
       num_dead = std::min(zone_size, length);
     }
   }
+  if (!release_set.empty()) {
+    ++dead_bytes_seq;
+  }
 }
 
 uint64_t ZonedAllocator::get_free()
@@ -286,7 +289,7 @@ int64_t ZonedAllocator::pick_zone_to_clean(float min_score, uint64_t min_saved)
     // avoid divide by zero on a zone with no live bytes
     float score =
       (float)zone_states[i].num_dead_bytes /
-      (float)(zone_states[i].get_num_live_bytes() + 1);
+      (float)std::max<uint64_t>(zone_states[i].get_num_live_bytes(), 1);
     if (score > 0) {
       ldout(cct, 20) << " zone 0x" << std::hex << i
 		     << " dead 0x" << zone_states[i].num_dead_bytes

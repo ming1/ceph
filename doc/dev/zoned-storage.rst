@@ -77,6 +77,20 @@ ahead and fails with ``ENOSPC`` as before.  The perf counter
 ``zoned_client_wait_lat`` counts the waits and the time they took, and
 ``zoned_cleaner_floor_zones`` also counts the zones reset for a waiting client.
 
+Above the ratio, up to ``bluestore_zoned_cleaner_idle_free_ratio`` (0.5 by
+default) of free space, the cleaner also cleans while the OSD is idle: no client
+transaction is in flight, and no client has read or written for
+``bluestore_zoned_cleaner_idle_ms`` milliseconds (1000 by default).  It then
+cleans only zones whose live share is at most
+``bluestore_zoned_cleaner_idle_max_live_ratio`` (0.25 by default, which moves
+0.33 bytes for each byte freed).  When a client comes back, it stops before the
+next object and leaves the zone for later.
+Setting the idle ratio to ``bluestore_zoned_cleaner_min_free_ratio`` turns idle
+cleaning off.  The perf counters ``zoned_cleaner_idle_zones`` and
+``zoned_cleaner_idle_stopped`` count the zones reset in idle mode, which
+``zoned_cleaner_floor_zones`` leaves out, and the idle cleans that a client
+stopped.
+
 Lost writes
 ~~~~~~~~~~~
 

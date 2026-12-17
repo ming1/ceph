@@ -2993,6 +2993,16 @@ void BlueStore::_init_logger()
     "Time client transactions waited for the zoned cleaner to free space",
     "zcwl",
     PerfCountersBuilder::PRIO_USEFUL);
+  b.add_u64_counter(l_bluestore_zoned_cleaner_idle_zones,
+    "zoned_cleaner_idle_zones",
+    "Zones the zoned cleaner reset while the OSD was idle",
+    "zciz",
+    PerfCountersBuilder::PRIO_USEFUL);
+  b.add_u64_counter(l_bluestore_zoned_cleaner_idle_stopped,
+    "zoned_cleaner_idle_stopped",
+    "Idle cleans of a zone the zoned cleaner stopped because a client came back",
+    "zcis",
+    PerfCountersBuilder::PRIO_USEFUL);
 
   logger = b.create_perf_counters();
   cct->get_perfcounters_collection()->add(logger);
@@ -9472,6 +9482,9 @@ int BlueStore::read(
   uint32_t op_flags)
 {
   auto start = mono_clock::now();
+  if (bdev->is_smr()) {
+    zoned.note_client_io();
+  }
   Collection *c = static_cast<Collection *>(c_.get());
   const coll_t &cid = c->get_cid();
   dout(15) << __func__ << " " << cid << " " << oid
@@ -10219,6 +10232,9 @@ int BlueStore::readv(
   uint32_t op_flags)
 {
   auto start = mono_clock::now();
+  if (bdev->is_smr()) {
+    zoned.note_client_io();
+  }
   Collection *c = static_cast<Collection *>(c_.get());
   const coll_t &cid = c->get_cid();
   dout(15) << __func__ << " " << cid << " " << oid
@@ -12808,6 +12824,8 @@ int BlueStore::queue_transactions(
     zoned.atomic_alloc_and_submit_lock, std::defer_lock);
   uint64_t free_before = 0;  // zoned: free space before this transaction
   if (bdev->is_smr()) {
+    // before the lock, which an idle cleaner holds while it moves an object
+    zoned.note_client_io();
     atomic_alloc_and_submit_guard.lock();
     zoned.wait_for_space(atomic_alloc_and_submit_guard, handle);
     free_before = alloc->get_free();

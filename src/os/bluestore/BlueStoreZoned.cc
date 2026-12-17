@@ -792,16 +792,30 @@ void BlueStoreZoned::cleaner_wake()
   zoned_cleaner_cond.notify_all();
 }
 
+// The free space at the floor and at the top of the idle band, from their
+// ratios of the sequential zones.
+BlueStoreZoned::free_limits_t BlueStoreZoned::free_limits()
+{
+  auto& conf = bstore->cct->_conf;
+  double seq_size =
+    bstore->bdev->get_size() - bstore->bdev->get_conventional_region_size();
+  return {conf->bluestore_zoned_cleaner_min_free_ratio * seq_size,
+	  conf->bluestore_zoned_cleaner_idle_free_ratio * seq_size};
+}
+
 void BlueStoreZoned::note_free_space(uint64_t free_before, uint64_t free_after)
 {
   // The cleaner checks free space when its sleep ends, and a fast device can
   // write what is left above the floor in that time.  So wake it when a
   // transaction took free space under the floor.  Not on every transaction
   // under the floor: a cleaner that finds no zone to clean has walked all
-  // zones.
-  double floor = bstore->cct->_conf->bluestore_zoned_cleaner_min_free_ratio *
-    (bstore->bdev->get_size() - bstore->bdev->get_conventional_region_size());
-  if (free_before > floor && free_after <= floor) {
+  // zones.  Likewise when a transaction took free space into the idle band,
+  // where the cleaner looks for the OSD to be idle.
+  auto [floor, idle] = free_limits();
+  auto crossed = [&](double limit) {
+    return free_before > limit && free_after <= limit;
+  };
+  if (crossed(floor) || (idle > floor && crossed(idle))) {
     cleaner_wake();
   }
 }
@@ -872,6 +886,24 @@ void BlueStoreZoned::notify_space_waiters(bool found_nothing)
   zoned_space_cond.notify_all();
 }
 
+// The OSD is idle when no client transaction is in flight, and no client has
+// read or written for bluestore_zoned_cleaner_idle_ms.  The transactions of
+// the cleaner have no throttle cost, so they do not count.
+ceph::signedspan BlueStoreZoned::time_to_idle()
+{
+  ceph::signedspan idle_time = std::chrono::milliseconds(
+    bstore->cct->_conf->bluestore_zoned_cleaner_idle_ms);
+  auto idle_from = last_client_io.load() + idle_time;
+  auto now = ceph::mono_clock::now();
+  if (now < idle_from) {
+    return idle_from - now;
+  }
+  if (bstore->throttle.get_current() > 0) {
+    return idle_time;
+  }
+  return ceph::signedspan::zero();
+}
+
 void BlueStoreZoned::cleaner_thread()
 {
   dout(10) << __func__ << " start" << dendl;
@@ -883,6 +915,17 @@ void BlueStoreZoned::cleaner_thread()
   ceph_assert(a);
   auto f = dynamic_cast<ZonedFreelistManager*>(bstore->fm);
   ceph_assert(f);
+  auto& conf = bstore->cct->_conf;
+  // Above the floor, which is checked first, and at or below the top of the
+  // idle band.  A band top at or below the floor turns idle cleaning off.
+  auto idle_band = [&] {
+    auto [floor, idle] = free_limits();
+    return idle > floor && a->get_free() <= idle;
+  };
+  // last_client_io and the dead bytes sequence number of the allocator when
+  // an idle scan last found no zone.  A new scan cannot find one either
+  // before clients read or write again, or more bytes in a zone are dead.
+  std::pair empty_idle_scan{ceph::mono_time::max(), uint64_t(0)};
   while (true) {
     // Exit promptly on shutdown, even when there is always a zone to clean
     // (otherwise the loop below would keep cleaning and never observe the stop
@@ -906,6 +949,19 @@ void BlueStoreZoned::cleaner_thread()
       float min_score = mode == clean_mode_t::waiter ? 0 : .05;
       uint64_t min_saved = zone_size / 32;  // min bytes saved to consider cleaning
       zone_to_clean = a->pick_zone_to_clean(min_score, min_saved);
+    } else if (idle_band()) {
+      // Idle mode: clean while the OSD is idle, and only zones with a live
+      // share u of at most r.  u <= r is dead/live >= (1-r)/r, so at most
+      // r/(1-r) bytes are moved for each byte freed.
+      mode = clean_mode_t::idle;
+      std::pair seen{last_client_io.load(), a->get_dead_bytes_seq()};
+      if (time_to_idle() == ceph::signedspan::zero() && seen != empty_idle_scan) {
+	double r = conf->bluestore_zoned_cleaner_idle_max_live_ratio;
+	zone_to_clean = a->pick_zone_to_clean((1 - r) / r, zone_size / 32);
+	if (zone_to_clean < 0) {
+	  empty_idle_scan = seen;
+	}
+      }
     }
     if (zone_to_clean < 0) {
       if (mode == clean_mode_t::waiter) {
@@ -915,13 +971,22 @@ void BlueStoreZoned::cleaner_thread()
 	break;
       }
       auto period = ceph::make_timespan(bstore->cct->_conf->bluestore_cleaner_sleep_interval);
+      if (mode == clean_mode_t::idle) {
+	// look again when the OSD can be idle, or, if it is, after the idle
+	// time, for new clients that came and went
+	auto wait = time_to_idle();
+	if (wait == ceph::signedspan::zero()) {
+	  wait = std::chrono::milliseconds(conf->bluestore_zoned_cleaner_idle_ms);
+	}
+	period = std::min(period, wait);
+      }
       dout(20) << __func__ << " sleep for " << period << dendl;
       zoned_cleaner_cond.wait_for(l, period);
       dout(20) << __func__ << " wake" << dendl;
     } else {
       l.unlock();
       a->set_cleaning_zone(zone_to_clean);
-      clean_zone(zone_to_clean, a, f);
+      clean_zone(zone_to_clean, a, f, mode);
       a->clear_cleaning_zone(zone_to_clean);
       l.lock();
     }
@@ -933,7 +998,8 @@ void BlueStoreZoned::cleaner_thread()
 void BlueStoreZoned::clean_zone(
   uint64_t zone,
   ZonedAllocator *a,
-  ZonedFreelistManager *f
+  ZonedFreelistManager *f,
+  clean_mode_t mode
   )
 {
   dout(10) << __func__ << " cleaning zone 0x" << std::hex << zone << std::dec << dendl;
@@ -972,6 +1038,17 @@ void BlueStoreZoned::clean_zone(
     if (zone != z) {
       dout(10) << __func__ << " reached end of zone refs" << dendl;
       break;
+    }
+    if (mode == clean_mode_t::idle &&
+	time_to_idle() > ceph::signedspan::zero()) {
+      // A client came back.  The zone is left as it is, to be picked again
+      // later.  What was moved is drained, as on the other ways out: umount
+      // drains before it stops the cleaner, and then stops the kv thread.
+      dout(10) << __func__ << " the OSD is not idle, stop cleaning zone 0x"
+	       << std::hex << zone << std::dec << dendl;
+      bstore->logger->inc(l_bluestore_zoned_cleaner_idle_stopped);
+      bstore->_osr_drain_all();
+      return;
     }
     dout(10) << __func__ << " zone 0x" << std::hex << zone << " offset 0x" << offset
 	     << std::dec << " " << oid << dendl;
@@ -1027,7 +1104,9 @@ void BlueStoreZoned::clean_zone(
   // the count is up when statfs shows the space
   dout(10) << __func__ << " done cleaning zone 0x" << std::hex << zone << std::dec
 	   << dendl;
-  bstore->logger->inc(l_bluestore_zoned_cleaner_floor_zones);
+  bstore->logger->inc(mode == clean_mode_t::idle ?
+		      l_bluestore_zoned_cleaner_idle_zones :
+		      l_bluestore_zoned_cleaner_floor_zones);
   a->reset_zone(zone);
   std::lock_guard l{zoned_cleaner_lock};
   notify_space_waiters(false);

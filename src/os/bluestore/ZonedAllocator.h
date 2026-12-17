@@ -40,6 +40,7 @@ class ZonedAllocator : public AllocatorBase {
   uint64_t starting_zone_num;
   uint64_t num_zones;
   std::atomic<uint32_t> cleaning_zone = -1;
+  std::atomic<uint64_t> dead_bytes_seq = 0;  ///< see get_dead_bytes_seq()
   std::vector<zone_state_t> zone_states;
   // Zones the cleaner failed to fully evacuate (residual live bytes it could
   // not relocate).  Excluded from future cleaning so the cleaner does not
@@ -87,6 +88,11 @@ public:
 
   uint64_t get_dead_bytes(uint32_t zone) {
     return zone_states[zone].num_dead_bytes;
+  }
+  /// Changes each time release() adds dead bytes, which can make a zone
+  /// worth cleaning that pick_zone_to_clean() did not take before.
+  uint64_t get_dead_bytes_seq() const {
+    return dead_bytes_seq;
   }
   uint64_t get_live_bytes(uint32_t zone) {
     std::scoped_lock l(lock);
