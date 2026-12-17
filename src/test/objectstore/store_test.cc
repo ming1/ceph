@@ -14298,6 +14298,197 @@ TEST_P(StoreTestSpecificAUSize, ZonedCleanerNoSpaceTest) {
   }
 }
 
+// What the zoned cleaner tests below share.  They fill much of a zoned device
+// with objects of 4 MiB in one collection.
+static const uint64_t zoned_obj_size = 4 * 1024 * 1024;
+
+// the sequential zones of a zoned store
+struct zoned_space_t {
+  uint64_t zone_size = 0;
+  uint64_t seq_size = 0;  ///< bytes in the sequential zones
+  uint64_t nseq = 0;      ///< number of sequential zones
+  unsigned per_zone = 0;  ///< objects of zoned_obj_size in a zone
+};
+
+// Skips the test, which fills |fills| of the device, unless the zones are at
+// most 512 MiB and hold whole sets of |align| objects, and there are
+// |min_nseq| to 128 sequential zones.  The caller checks IsSkipped().
+static void zoned_test_space(
+  ObjectStore *store, unsigned align, uint64_t min_nseq, const char *fills,
+  zoned_space_t *sp)
+{
+  BlueStore* bstore = dynamic_cast<BlueStore*>(store);
+  ceph_assert(bstore);
+  sp->zone_size = bstore->get_bdev()->get_zone_size();
+  sp->seq_size = bstore->get_bdev()->get_size() -
+    bstore->get_bdev()->get_conventional_region_size();
+  sp->nseq = sp->seq_size / sp->zone_size;
+  sp->per_zone = sp->zone_size / zoned_obj_size;
+  if (sp->zone_size > 512 * 1024 * 1024 ||
+      sp->zone_size % (align * zoned_obj_size)) {
+    GTEST_SKIP() << "the zone size does not fit this test";
+  }
+  if (sp->nseq < min_nseq || sp->nseq > 128) {
+    GTEST_SKIP() << "this test fills " << fills << " of the device, and "
+		 << sp->nseq
+		 << " sequential zones are too few or too many for that";
+  }
+}
+
+// object i of the set |name|
+static ghobject_t zoned_oid(const std::string& name, unsigned i)
+{
+  return ghobject_t(hobject_t(sobject_t(name + " " + stringify(i), CEPH_NOSNAP),
+			      "", i * 2654435761u, 555, ""));
+}
+
+// eight patterns of zoned_obj_size that do not compress; object i gets
+// pattern i % 8
+static std::vector<bufferlist> zoned_patterns()
+{
+  std::vector<bufferlist> patterns(8);
+  for (unsigned n = 0; n < patterns.size(); ++n) {
+    bufferptr bp(zoned_obj_size);
+    std::mt19937_64 rng(n + 1);
+    for (uint64_t off = 0; off < zoned_obj_size; off += sizeof(uint64_t)) {
+      uint64_t v = rng();
+      memcpy(bp.c_str() + off, &v, sizeof(v));
+    }
+    patterns[n].append(bp);
+  }
+  return patterns;
+}
+
+static uint64_t zoned_available(ObjectStore *store)
+{
+  struct store_statfs_t st;
+  EXPECT_EQ(0, store->statfs(&st));
+  return st.available;
+}
+
+// Remove the objects 0 to n-1 of the set |name| for which pred() is true, up
+// to 256 in a transaction.
+static void zoned_remove_if(
+  ObjectStore *store, ObjectStore::CollectionHandle& ch, const coll_t& cid,
+  const std::string& name, unsigned n, std::function<bool(unsigned)> pred)
+{
+  for (unsigned i = 0; i < n; i += 256) {
+    ObjectStore::Transaction t;
+    for (unsigned k = i; k < std::min(n, i + 256); ++k) {
+      if (pred(k)) {
+	t.remove(cid, zoned_oid(name, k));
+      }
+    }
+    int r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
+// A client write that takes free space under the floor of the cleaner wakes
+// the cleaner.  Its timer is at 600 s, so only the wakeup can make it reset a
+// zone within 10 s.
+TEST_P(StoreTestSpecificAUSize, ZonedCleanerWakeTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0.25");
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "600");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+
+  zoned_space_t sp;
+  zoned_test_space(store.get(), 1, 8, "three quarters", &sp);
+  if (IsSkipped()) {
+    return;
+  }
+  // bluestore_zoned_cleaner_min_free_ratio of the sequential zones
+  const uint64_t min_free = sp.seq_size / 4;
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  const char *name = "cleaner wake";
+  auto oid = [&](unsigned i) { return zoned_oid(name, i); };
+  auto patterns = zoned_patterns();
+  auto content = [&](unsigned i) -> bufferlist& { return patterns[i % 8]; };
+  auto available = [&]() { return zoned_available(store.get()); };
+
+  // Three zones of objects, of which one in eight is kept.  The cleaner is
+  // asleep: free space is far above the floor.
+  unsigned nobj = 0;
+  for (; nobj < 3 * sp.per_zone; ++nobj) {
+    bufferlist bl = content(nobj);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(nobj), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  auto kept = [&](unsigned i) { return i >= 3 * sp.per_zone || i % 8 == 0; };
+  ASSERT_NO_FATAL_FAILURE(zoned_remove_if(
+    store.get(), ch, cid, name, nobj, [&](unsigned i) { return !kept(i); }));
+  ch->flush();
+  ASSERT_GT(available(), min_free);
+
+  // Write until free space is under the floor.
+  const PerfCounters* logger = store->get_perf_counters();
+  const uint64_t zones_before =
+    logger->get(l_bluestore_zoned_cleaner_floor_zones);
+  const uint64_t moved_before =
+    logger->get(l_bluestore_zoned_cleaner_moved_bytes);
+  while (available() > min_free) {
+    ASSERT_LT(nobj, sp.nseq * sp.per_zone);
+    bufferlist bl = content(nobj);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(nobj), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+    ++nobj;
+  }
+
+  // The last write woke the cleaner.  It moves the live data out of a
+  // mostly dead zone and resets the zone.
+  const uint64_t low = available();
+  bool cleaned = false;
+  for (int i = 0; i < 100 && !cleaned; ++i) {
+    cleaned = available() >= low + sp.zone_size / 2;
+    if (!cleaned) {
+      usleep(100000);
+    }
+  }
+  ASSERT_TRUE(cleaned) << "no zone was cleaned within 10 seconds";
+  EXPECT_LT(zones_before, logger->get(l_bluestore_zoned_cleaner_floor_zones));
+  EXPECT_LT(moved_before, logger->get(l_bluestore_zoned_cleaner_moved_bytes));
+
+  for (unsigned i = 0; i < nobj; ++i) {
+    if (!kept(i)) {
+      ASSERT_FALSE(store->exists(ch, oid(i)));
+      continue;
+    }
+    if (i >= 3 * sp.per_zone && i % 16) {
+      continue;  // a sample of the later objects is enough
+    }
+    bufferlist in;
+    r = store->read(ch, oid(i), 0, zoned_obj_size, in);
+    ASSERT_EQ((int)zoned_obj_size, r) << "object " << i;
+    ASSERT_TRUE(bl_eq(content(i), in)) << "object " << i;
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+    zoned_remove_if(store.get(), ch, cid, name, nobj, kept));
+  {
+    ObjectStore::Transaction t;
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
 // Many writes smaller than the allocation unit, with holes between them.  On
 // a zoned device a small write cannot go into the unit that holds the data
 // around it, so it has to take that data along to its new unit, or the
