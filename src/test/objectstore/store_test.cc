@@ -14489,6 +14489,119 @@ TEST_P(StoreTestSpecificAUSize, ZonedCleanerWakeTest) {
   }
 }
 
+// Client writes leave the last two zones to the cleaner: while less space is
+// free, a client transaction waits until the cleaner has reset a zone.  The
+// cleaner's ratio is 0 and its timer at 600 s, so only a waiting client can
+// make it clean.  Without the wait the writes run out of space.
+TEST_P(StoreTestSpecificAUSize, ZonedClientWaitTest) {
+  if (string(GetParam()) != "bluestore" || !smr) {
+    GTEST_SKIP() << "not bluestore on a zoned device, skipping";
+  }
+  SetVal(g_conf(), "bluestore_zoned_cleaner_min_free_ratio", "0");
+  SetVal(g_conf(), "bluestore_cleaner_sleep_interval", "600");
+  g_conf().apply_changes(nullptr);
+  StartDeferred(4096);
+
+  zoned_space_t sp;
+  zoned_test_space(store.get(), 8, 8, "all", &sp);
+  if (IsSkipped()) {
+    return;
+  }
+  // bluestore_zoned_min_free_zones
+  const uint64_t min_free = 2 * sp.zone_size;
+
+  int r;
+  coll_t cid(spg_t(pg_t(0, 555), shard_id_t::NO_SHARD));
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+  const char *name = "client wait";
+  auto oid = [&](unsigned i) { return zoned_oid(name, i); };
+  auto patterns = zoned_patterns();
+  auto content = [&](unsigned i) -> bufferlist& { return patterns[i % 8]; };
+  auto available = [&]() { return zoned_available(store.get()); };
+  const PerfCounters* logger = store->get_perf_counters();
+  auto waits = [&]() {
+    return logger->get_tavg_ns(l_bluestore_zoned_client_wait_lat).second;
+  };
+
+  // Write objects and remove seven of eight right away, so that every zone
+  // is mostly dead, until free space is under the limit.
+  unsigned nobj = 0;
+  auto kept = [](unsigned i) { return i % 8 == 0; };
+  auto write_next = [&]() {
+    bufferlist bl = content(nobj);
+    ObjectStore::Transaction t;
+    t.write(cid, oid(nobj), 0, bl.length(), bl);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+    if (!kept(nobj)) {
+      ObjectStore::Transaction rm;
+      rm.remove(cid, oid(nobj));
+      r = queue_transaction(store, ch, std::move(rm));
+      ASSERT_EQ(r, 0);
+    }
+    ++nobj;
+  };
+  while (available() >= min_free) {
+    ASSERT_LT(nobj, sp.nseq * sp.per_zone);
+    ASSERT_NO_FATAL_FAILURE(write_next());
+  }
+
+  // Four zones more.  They fit only if the cleaner resets zones, and it
+  // does so only for a waiting client.
+  const uint64_t zones_before =
+    logger->get(l_bluestore_zoned_cleaner_floor_zones);
+  for (unsigned i = 0; i < 4 * sp.per_zone; ++i) {
+    ASSERT_NO_FATAL_FAILURE(write_next());
+  }
+  EXPECT_LT(0u, waits());
+  EXPECT_LT(zones_before, logger->get(l_bluestore_zoned_cleaner_floor_zones));
+
+  auto verify = [&]() {
+    for (unsigned i = 0; i < nobj; ++i) {
+      if (!kept(i)) {
+	continue;
+      }
+      if (i % 64) {
+	continue;  // a sample is enough
+      }
+      bufferlist in;
+      r = store->read(ch, oid(i), 0, zoned_obj_size, in);
+      ASSERT_EQ((int)zoned_obj_size, r) << "object " << i;
+      ASSERT_TRUE(bl_eq(content(i), in)) << "object " << i;
+    }
+  };
+  verify();
+
+  // Umount with free space still under the limit and nobody waiting, then
+  // write until a client waits again: the restarted cleaner serves it.
+  ch.reset();
+  ASSERT_EQ(0, store->umount());
+  ASSERT_EQ(0, store->fsck(false));
+  ASSERT_EQ(0, store->mount());
+  ch = store->open_collection(cid);
+  verify();
+  const uint64_t waits_before = waits();
+  for (unsigned i = 0; i < 4 * sp.per_zone && waits() == waits_before; ++i) {
+    ASSERT_NO_FATAL_FAILURE(write_next());
+  }
+  EXPECT_LT(waits_before, waits());
+
+  ASSERT_NO_FATAL_FAILURE(
+    zoned_remove_if(store.get(), ch, cid, name, nobj, kept));
+  {
+    ObjectStore::Transaction t;
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
 // Many writes smaller than the allocation unit, with holes between them.  On
 // a zoned device a small write cannot go into the unit that holds the data
 // around it, so it has to take that data along to its new unit, or the
