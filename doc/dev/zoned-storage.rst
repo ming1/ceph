@@ -19,6 +19,86 @@ drives are high capacity hard drives with the ZBC/ZAC interface.  The longer
 term goal is to support ZNS SSDs, as they become available, as well as overwrite
 workloads.
 
+Current status (restored support)
+---------------------------------
+
+Zoned BlueStore works on host-managed SMR drives.  BlueFS/RocksDB are kept in
+the conventional zones at the start of the drive.  If the last sequential zone
+is smaller than the others, it is left unused.
+
+Inline compression is supported on zoned data devices.  Compressed blobs are
+immutable, allocation-unit aligned and garbage-collected, which already matches
+the append-only zoned model, so no on-disk format change is required.  Both
+BlueStore write paths work on zoned devices: the classic path and the newer
+``bluestore_write_v2`` path (which, on sequential zones, appends fresh blobs
+only, writes each allocation unit in full, and maintains the per-zone cleaner
+references the GC relies on).
+
+A write smaller than the allocation unit is not deferred on a zoned device: it
+is one asynchronous write of its own, and the kernel sends the writes of one
+zone to the device one at a time.  A transaction with about as many small writes
+as ``bdev_aio_max_queue_depth`` (1024 by default) is then submitted in many
+parts, and can run out of the retries of ``bdev_aio_submit_retry_max``, which
+aborts the OSD.  Raise ``bdev_aio_max_queue_depth`` for such a workload, 4096
+for example; each block device of each OSD takes that many from the
+``fs.aio-max-nr`` limit of the host.
+
+Space accounting and cleaning
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The space of a removed or overwritten object is *dead*: it counts as used until
+the cleaner has moved the live data out of its zone and reset the zone.  The
+conventional zones always count as used.  The cleaner starts when the free part
+of the sequential zones falls to ``bluestore_zoned_cleaner_min_free_ratio``
+(0.25 by default), so:
+
+- The usage an OSD reports is live plus dead data.  It does not fall right
+  after data is removed, and an OSD that was filled to 75% stays near that.
+- Cleaning starts well before the OSD full ratios (``nearfull_ratio`` is 0.85
+  by default), which also leave the room the cleaner needs to move live data.
+
+A higher ratio reclaims earlier, but moves more live data.  Keep it above the
+free space the full ratios leave.
+
+The write that takes free space under the ratio wakes the cleaner.  Otherwise
+the cleaner looks every ``bluestore_cleaner_sleep_interval`` seconds (5 by
+default), which also finds data removed while free space is under the ratio.
+The perf counter ``zoned_cleaner_floor_zones`` counts the zones the cleaner
+reset.  ``zoned_cleaner_moved_bytes`` counts the bytes it rewrote to move live
+data: the whole object extents that had data in those zones, before
+compression.
+
+Client writes leave the last ``bluestore_zoned_min_free_zones`` zones (2 by
+default) to the cleaner, so that it always has room to move live data.  While
+less space is free, a client transaction waits until the cleaner has reset a
+zone.  The cleaner then cleans whatever the ratio is, and takes any zone worth
+cleaning.  If it finds nothing to clean, the store is full: the transaction goes
+ahead and fails with ``ENOSPC`` as before.  The perf counter
+``zoned_client_wait_lat`` counts the waits and the time they took, and
+``zoned_cleaner_floor_zones`` also counts the zones reset for a waiting client.
+
+Above the ratio, up to ``bluestore_zoned_cleaner_idle_free_ratio`` (0.5 by
+default) of free space, the cleaner also cleans while the OSD is idle: no client
+transaction is in flight, and no client has read or written for
+``bluestore_zoned_cleaner_idle_ms`` milliseconds (1000 by default).  It then
+cleans only zones whose live share is at most
+``bluestore_zoned_cleaner_idle_max_live_ratio`` (0.25 by default, which moves
+0.33 bytes for each byte freed).  When a client comes back, it stops before the
+next object and leaves the zone for later.
+Setting the idle ratio to ``bluestore_zoned_cleaner_min_free_ratio`` turns idle
+cleaning off.  The perf counters ``zoned_cleaner_idle_zones`` and
+``zoned_cleaner_idle_stopped`` count the zones reset in idle mode, which
+``zoned_cleaner_floor_zones`` leaves out, and the idle cleans that a client
+stopped.
+
+Lost writes
+~~~~~~~~~~~
+
+If a zone on the device misses data that BlueStore committed (the drive lost
+acknowledged writes, or another tool reset the zone), the OSD fails to mount
+with ``EIO`` and ``repair`` cannot fix it: redeploy the OSD (see
+:ref:`rados-replacing-an-osd`) and check the drive.
+
 The first patch in these series enabled writing data to HM-SMR drives.  This
 patch introduces ZonedFreelistManger, a FreelistManager implementation that
 passes enough information to ZonedAllocator to correctly initialize state of

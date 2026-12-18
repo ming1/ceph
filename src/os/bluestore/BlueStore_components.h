@@ -201,6 +201,14 @@ namespace bluestore {
     std::set<OnodeRef> onodes;     ///< these need to be updated/written
     std::set<OnodeRef> modified_objects;  ///< objects we modified (and need a ref)
 
+    // zone refs to add/remove.  each zone ref is a (zone, offset) tuple.  The offset
+    // is the first offset in the zone that the onode touched; subsequent writes
+    // to that zone do not generate additional refs.  This is a bit imprecise but
+    // is sufficient to generate reasonably sequential reads when doing zone
+    // cleaning with less metadata than a ref for every extent.
+    std::map<std::pair<OnodeRef, uint32_t>, uint64_t> new_zone_offset_refs;
+    std::map<std::pair<OnodeRef, uint32_t>, uint64_t> old_zone_offset_refs;
+
     std::set<SharedBlobRef> shared_blobs;  ///< these need to be updated/written
 
     KeyValueDB::Transaction t; ///< then we will commit this
@@ -286,6 +294,21 @@ namespace bluestore {
     inline void note_removed_object(OnodeRef& o) {
       modified_objects.insert(o);
       onodes.erase(o);
+    }
+
+    void note_write_zone_offset(OnodeRef& o, uint32_t zone, uint64_t offset) {
+      o->onode.zone_offset_refs[zone] = offset;
+      new_zone_offset_refs[std::make_pair(o, zone)] = offset;
+    }
+    void note_release_zone_offset(OnodeRef& o, uint32_t zone, uint64_t offset) {
+      o->onode.zone_offset_refs.erase(zone);
+      // A ref that this transaction added has no key in the db yet.  Forget
+      // it: txc_finalize_kv() sets the new keys after it removes the old
+      // ones, so the key would stay.
+      if (new_zone_offset_refs.erase(std::make_pair(o, zone))) {
+	return;
+      }
+      old_zone_offset_refs[std::make_pair(o, zone)] = offset;
     }
 
     void aio_finish(BlueStore* store) override {

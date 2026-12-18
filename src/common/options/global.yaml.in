@@ -5569,6 +5569,7 @@ options:
   - btree
   - hybrid
   - hybrid_btree2
+  - zoned
   with_legacy: true
 - name: bluestore_freelist_blocks_per_key
   type: size
@@ -7284,6 +7285,7 @@ options:
   enum_values:
   - aio
   - spdk
+  - hm_smr
 - name: bdev_stalled_read_warn_lifetime
   type: uint
   level: advanced
@@ -7327,6 +7329,85 @@ options:
   desc: How long the BlueStore cleaner should sleep before re-checking utilization
   default: 5
   with_legacy: true
+- name: bluestore_zoned_cleaner_min_free_ratio
+  type: float
+  level: advanced
+  desc: Free-space ratio below which the zoned (SMR/ZNS) cleaner starts garbage
+    collecting
+  long_desc: The zoned cleaner only relocates live data and reclaims zones once the
+    fraction of free sequential space drops below this ratio; above it the abundant
+    free space is used as over-provisioning, avoiding write amplification that would
+    steal device bandwidth from client writes. Lower values delay GC (more
+    over-provisioning, less write amplification); higher values start GC sooner.
+  default: 0.25
+  min: 0
+  max: 1
+  with_legacy: true
+- name: bluestore_zoned_min_free_zones
+  type: uint
+  level: advanced
+  desc: Sequential zones that client writes leave free for the zoned (SMR/ZNS) cleaner
+  long_desc: While less free space than this many zones is left, a client transaction
+    waits until the zoned cleaner has reset a zone, so that the cleaner always has room
+    to move live data. If the cleaner finds nothing to clean, the transaction goes ahead
+    and fails as the store is full.
+  default: 2
+  see_also:
+  - bluestore_zoned_cleaner_min_free_ratio
+  flags:
+  - runtime
+  with_legacy: true
+- name: bluestore_zoned_cleaner_idle_free_ratio
+  type: float
+  level: advanced
+  desc: Free-space ratio at or below which the zoned (SMR/ZNS) cleaner also cleans
+    while the OSD is idle
+  long_desc: Above bluestore_zoned_cleaner_min_free_ratio and at or below this ratio,
+    the zoned cleaner cleans only while no client reads or writes, only zones with
+    at most bluestore_zoned_cleaner_idle_max_live_ratio live data, and it stops
+    when a client comes back. Set it to bluestore_zoned_cleaner_min_free_ratio to
+    turn idle cleaning off.
+  default: 0.5
+  min: 0
+  max: 1
+  see_also:
+  - bluestore_zoned_cleaner_min_free_ratio
+  - bluestore_zoned_cleaner_idle_max_live_ratio
+  - bluestore_zoned_cleaner_idle_ms
+  flags:
+  - runtime
+  with_legacy: true
+- name: bluestore_zoned_cleaner_idle_max_live_ratio
+  type: float
+  level: advanced
+  desc: Largest live share of a zone that the zoned (SMR/ZNS) cleaner cleans while
+    the OSD is idle
+  long_desc: At 0.25 the cleaner moves 0.33 bytes for each byte it frees.
+  default: 0.25
+  min: 0.01
+  max: 1
+  see_also:
+  - bluestore_zoned_cleaner_idle_free_ratio
+  flags:
+  - runtime
+  with_legacy: true
+- name: bluestore_zoned_cleaner_idle_ms
+  type: uint
+  level: advanced
+  desc: How many milliseconds no client must read or write before the zoned
+    (SMR/ZNS) cleaner counts the OSD as idle
+  default: 1000
+  min: 1
+  see_also:
+  - bluestore_zoned_cleaner_idle_free_ratio
+  flags:
+  - runtime
+  with_legacy: true
+- name: bluestore_assume_clean_zones
+  type: bool
+  level: advanced
+  desc: Bypass physical zone resets during mkfs if the hardware zones are already manually cleared
+  default: false
 - name: bluestore_onode_segment_size
   type: size
   level: advanced
